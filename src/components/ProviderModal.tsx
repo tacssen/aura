@@ -1,13 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
+  ClipboardPaste,
   Copy,
   Eye,
   EyeOff,
   Loader2,
   Plus,
   RefreshCw,
-  ShieldCheck,
   Trash2,
   XCircle
 } from 'lucide-react';
@@ -19,18 +19,25 @@ import type {
 } from '../types';
 import { auraBridge } from '../bridge/auraNative';
 import {
-  buildChatEndpoint,
   isTemperatureSupported,
   normalizeBaseUrl,
   PROVIDER_PRESETS
 } from '../utils/urlAndPrompts';
+import {
+  parseSmartRelayPaste,
+  resolveCleanModelName,
+  translateRelayError,
+  type AuraPluginManifest
+} from '../utils/pluginEngine';
 import { SpringModalSheet } from './SpringModalSheet';
+import { AuraSelectField } from './AuraControls';
 
 interface ProviderModalProps {
   open: boolean;
   providers: ProviderConfig[];
   activeProviderId: string;
   hasActiveSessionMessages: boolean;
+  plugins?: AuraPluginManifest[];
   reduceMotion?: boolean;
   onClose: () => void;
   onSaveProviders: (
@@ -45,6 +52,7 @@ export const ProviderModal: React.FC<ProviderModalProps> = ({
   providers,
   activeProviderId,
   hasActiveSessionMessages,
+  plugins,
   reduceMotion = false,
   onClose,
   onSaveProviders
@@ -60,6 +68,7 @@ export const ProviderModal: React.FC<ProviderModalProps> = ({
   const [fetchingModels, setFetchingModels] = useState(false);
   const [modelOptions, setModelOptions] = useState<string[]>([]);
   const [modelsHint, setModelsHint] = useState('');
+  const [pasteNotice, setPasteNotice] = useState('');
 
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<ConnectionTestResult | null>(null);
@@ -78,6 +87,7 @@ export const ProviderModal: React.FC<ProviderModalProps> = ({
     setApiKeyInput('');
     setTestResult(null);
     setModelsHint('');
+    setPasteNotice('');
     setFormError('');
 
     void (async () => {
@@ -104,12 +114,39 @@ export const ProviderModal: React.FC<ProviderModalProps> = ({
     setTestResult(null);
     setModelOptions([]);
     setModelsHint('');
+    setPasteNotice('');
   }, [selectedId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!open || !current) return null;
 
   const updateCurrent = (patch: Partial<ProviderConfig>) => {
     setList((prev) => prev.map((p) => (p.id === current.id ? { ...p, ...patch } : p)));
+  };
+
+  const handleSmartPaste = async () => {
+    setFormError('');
+    setPasteNotice('');
+    try {
+      const raw = await navigator.clipboard.readText();
+      const parsed = parseSmartRelayPaste(raw);
+      if (!parsed.baseUrl && !parsed.apiKey && !parsed.modelId) {
+        setPasteNotice('剪贴板中未识别到链接或 sk- 密钥');
+        return;
+      }
+      const patch: Partial<ProviderConfig> = {};
+      if (parsed.baseUrl) patch.baseUrl = parsed.baseUrl;
+      if (parsed.modelId) patch.modelId = parsed.modelId;
+      if (Object.keys(patch).length) updateCurrent(patch);
+      if (parsed.apiKey) setApiKeyInput(parsed.apiKey);
+      const found = [
+        parsed.baseUrl ? '地址' : '',
+        parsed.apiKey ? '密钥' : '',
+        parsed.modelId ? '模型' : ''
+      ].filter(Boolean);
+      setPasteNotice(`已自动识别并填入：${found.join('、')}`);
+    } catch {
+      setPasteNotice('请直接在下方粘贴地址与密钥');
+    }
   };
 
   const handleAddProvider = () => {
@@ -150,7 +187,6 @@ export const ProviderModal: React.FC<ProviderModalProps> = ({
   const savedKeyInfo = keyMap[current.id] || { hasKey: false, maskedKey: '' };
   const currentPreset =
     PROVIDER_PRESETS.find((p) => p.id === presetId) || PROVIDER_PRESETS[0];
-  const resolvedEndpoint = buildChatEndpoint(current.baseUrl, current.protocol);
   const supportsTemp = isTemperatureSupported(current.modelId);
 
   const handleFetchModels = async () => {
@@ -268,6 +304,10 @@ export const ProviderModal: React.FC<ProviderModalProps> = ({
     }
   };
 
+  const translatedFailure = testResult && !testResult.textTestOk
+    ? translateRelayError(`${testResult.statusCode || ''} ${testResult.humanMessage || ''}`)
+    : null;
+
   return (
     <SpringModalSheet
       open={open}
@@ -276,16 +316,14 @@ export const ProviderModal: React.FC<ProviderModalProps> = ({
       reduceMotion={reduceMotion}
       onClose={onClose}
       footer={
-        <div className="flex items-center gap-3">
-          <button
-            type="button"
-            disabled={saving}
-            onClick={() => void handleSaveAndActivate()}
-            className="aura-primary w-full"
-          >
-            {saving ? '正在连接' : '使用此模型'}
-          </button>
-        </div>
+        <button
+          type="button"
+          disabled={saving}
+          onClick={() => void handleSaveAndActivate()}
+          className="aura-primary w-full"
+        >
+          {saving ? '正在连接' : '使用此模型'}
+        </button>
       }
     >
       <div className="space-y-4">
@@ -298,10 +336,10 @@ export const ProviderModal: React.FC<ProviderModalProps> = ({
                 key={p.id}
                 type="button"
                 onClick={() => setSelectedId(p.id)}
-                className={`shrink-0 min-h-[38px] px-3.5 rounded-full text-xs font-medium transition-colors ${
+                className={`shrink-0 min-h-[38px] px-3.5 rounded-full border text-subhead transition-colors ${
                   active
-                    ? 'bg-[#0D0D0D] text-white dark:bg-[#ECECEC] dark:text-[#0D0D0D]'
-                    : 'bg-s2 text-fg/65'
+                    ? 'border-fg/25 bg-s2 font-semibold text-fg'
+                    : 'border-hairline bg-s1 text-fg/65 active:bg-s2'
                 }`}
               >
                 {p.name}
@@ -311,40 +349,47 @@ export const ProviderModal: React.FC<ProviderModalProps> = ({
           <button
             type="button"
             onClick={handleAddProvider}
-            className="shrink-0 min-h-[38px] px-3 rounded-full bg-s2 text-xs font-medium inline-flex items-center gap-1"
+            className="shrink-0 min-h-[38px] px-3 rounded-full border border-hairline bg-s1 text-subhead font-medium text-fg/75 inline-flex items-center gap-1 active:bg-s2"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>新增接口</span>
           </button>
         </div>
 
-        {/* 接口名与快速预设模板 */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+        {/* 一键智能识别中转分享链接与密钥 */}
+        <div className="flex items-center justify-between gap-2 rounded-md border border-hairline bg-s1 px-3.5 py-2.5">
+          <span className="text-caption text-fg/65">一键识别已复制的链接与密钥</span>
+          <button
+            type="button"
+            onClick={() => void handleSmartPaste()}
+            className="inline-flex min-h-8 shrink-0 items-center gap-1 rounded-full bg-s2 px-3 text-caption font-medium text-fg/85 active:bg-s3"
+          >
+            <ClipboardPaste size={13} /> 智能粘贴
+          </button>
+        </div>
+        {pasteNotice && <p className="text-caption text-accent">{pasteNotice}</p>}
+
+        {/* 服务商预设与名称 */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
-            <label className="block text-xs text-fg/65 mb-1">
-              服务商
-            </label>
-            <select
+            <label className="block text-caption text-fg/60 mb-1.5">服务商</label>
+            <AuraSelectField
+              title="选择服务商预设"
               value={presetId}
-              onChange={(e) => handleSelectPreset(e.target.value)}
-              className="w-full min-h-[44px] px-3 rounded-xl bg-s2 text-xs outline-none"
-            >
-              {PROVIDER_PRESETS.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.label}
-                </option>
-              ))}
-            </select>
+              reduceMotion={reduceMotion}
+              options={PROVIDER_PRESETS.map((p) => ({ value: p.id, label: p.label }))}
+              onChange={handleSelectPreset}
+            />
           </div>
 
           <div>
-            <div className="flex items-center justify-between mb-1">
-              <label className="text-xs text-fg/65">名称</label>
+            <div className="flex items-center justify-between mb-1.5">
+              <label className="text-caption text-fg/60">名称</label>
               {list.length > 1 && (
                 <button
                   type="button"
                   onClick={() => void handleDeleteCurrent()}
-                  className="text-[11px] text-red-500 inline-flex items-center gap-0.5"
+                  className="text-caption text-danger inline-flex items-center gap-0.5"
                 >
                   <Trash2 className="w-3 h-3" />
                   删除此接口
@@ -355,7 +400,7 @@ export const ProviderModal: React.FC<ProviderModalProps> = ({
               type="text"
               value={current.name}
               onChange={(e) => updateCurrent({ name: e.target.value })}
-              className="w-full min-h-[44px] px-3 rounded-xl bg-s2 text-xs outline-none"
+              className="aura-field min-h-[44px]"
             />
           </div>
         </div>
@@ -363,10 +408,8 @@ export const ProviderModal: React.FC<ProviderModalProps> = ({
         {/* 协议与地址 */}
         <div>
           <div className="flex items-center justify-between mb-1.5">
-            <label className="text-xs font-medium text-fg/65">
-              服务地址
-            </label>
-            <div className="inline-flex rounded-lg bg-s2 p-0.5 text-[11px]">
+            <label className="text-caption font-medium text-fg/60">服务地址</label>
+            <div className="inline-flex rounded-[10px] bg-s2 p-0.5 text-caption">
               {(
                 [
                   { id: 'openai_compat', label: 'OpenAI 兼容' },
@@ -377,10 +420,10 @@ export const ProviderModal: React.FC<ProviderModalProps> = ({
                   key={pt.id}
                   type="button"
                   onClick={() => updateCurrent({ protocol: pt.id })}
-                  className={`px-2 py-1 rounded-md ${
+                  className={`px-2.5 py-1 rounded-[8px] transition-colors ${
                     current.protocol === pt.id
-                      ? 'bg-white dark:bg-[#383838] font-medium shadow-sm'
-                      : 'opacity-65'
+                      ? 'bg-s1 font-medium text-fg/90 shadow-sm'
+                      : 'text-fg/55'
                   }`}
                 >
                   {pt.label}
@@ -394,34 +437,26 @@ export const ProviderModal: React.FC<ProviderModalProps> = ({
             value={current.baseUrl}
             onChange={(e) => updateCurrent({ baseUrl: e.target.value })}
             placeholder="https://api.example.com/v1"
-            className="w-full min-h-[46px] px-3.5 rounded-xl bg-s2 text-sm outline-none"
+            className="aura-field min-h-[46px]"
           />
         </div>
 
         {/* API Key */}
         <div>
-          <div className="flex items-center justify-between mb-1.5">
-            <label className="text-xs font-medium text-fg/65">
-              密钥
-            </label>
-
-          </div>
+          <label className="block text-caption font-medium text-fg/60 mb-1.5">密钥</label>
           <div className="relative flex items-center">
             <input
               type={showKey ? 'text' : 'password'}
               value={apiKeyInput}
               onChange={(e) => setApiKeyInput(e.target.value)}
-              placeholder={
-                savedKeyInfo.hasKey
-                  ? '已保存'
-                  : '粘贴 sk-... 密钥'
-              }
-              className="w-full min-h-[46px] pl-3.5 pr-12 rounded-xl bg-s2 text-sm outline-none"
+              placeholder={savedKeyInfo.hasKey ? '已加密保存（留空保持不变）' : '粘贴 sk-... 密钥'}
+              className="aura-field min-h-[46px] pr-12"
             />
             <button
               type="button"
+              aria-label={showKey ? '隐藏密钥' : '显示密钥'}
               onClick={() => setShowKey((v) => !v)}
-              className="absolute right-1 min-w-[44px] min-h-[44px] inline-flex items-center justify-center text-[#676767]"
+              className="absolute right-1 min-w-[44px] min-h-[44px] inline-flex items-center justify-center text-fg/55"
             >
               {showKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
             </button>
@@ -431,20 +466,14 @@ export const ProviderModal: React.FC<ProviderModalProps> = ({
         {/* 模型 ID */}
         <div>
           <div className="flex items-center justify-between mb-1.5">
-            <label className="text-xs font-medium text-fg/65">
-              模型
-            </label>
+            <label className="text-caption font-medium text-fg/60">模型</label>
             <button
               type="button"
               disabled={fetchingModels}
               onClick={() => void handleFetchModels()}
-              className="inline-flex items-center gap-1 min-h-[34px] px-2.5 rounded-lg text-xs bg-s2"
+              className="inline-flex items-center gap-1 min-h-8 px-3 rounded-full text-caption bg-s2 text-fg/80 active:bg-s3"
             >
-              {fetchingModels ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <RefreshCw className="w-3.5 h-3.5" />
-              )}
+              {fetchingModels ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
               <span>获取列表</span>
             </button>
           </div>
@@ -454,94 +483,101 @@ export const ProviderModal: React.FC<ProviderModalProps> = ({
             value={current.modelId}
             onChange={(e) => updateCurrent({ modelId: e.target.value })}
             placeholder={currentPreset.placeholderModel}
-            className="w-full min-h-[46px] px-3.5 rounded-xl bg-s2 text-sm outline-none"
+            className="aura-field min-h-[46px]"
           />
 
           {modelOptions.length > 0 && (
-            <select
-              value={modelOptions.includes(current.modelId) ? current.modelId : ''}
-              onChange={(e) => {
-                if (e.target.value) updateCurrent({ modelId: e.target.value });
-              }}
-              className="mt-2 w-full min-h-[42px] px-3 rounded-xl bg-s2 text-xs outline-none"
-            >
-              <option value="">选择模型</option>
-              {modelOptions.map((m) => (
-                <option key={m} value={m}>
-                  {m}
-                </option>
-              ))}
-            </select>
+            <div className="mt-2">
+              <AuraSelectField
+                title="从上游列表选择模型"
+                placeholder="从已拉取列表选择模型"
+                value={modelOptions.includes(current.modelId) ? current.modelId : ''}
+                reduceMotion={reduceMotion}
+                options={modelOptions.map((m) => {
+                  const clean = resolveCleanModelName(m, plugins);
+                  return {
+                    value: m,
+                    label: clean,
+                    description: clean !== m ? m : undefined
+                  };
+                })}
+                onChange={(m) => { if (m) updateCurrent({ modelId: m }); }}
+              />
+            </div>
           )}
-          {modelsHint && (
-            <p className="mt-1 text-[11px] text-fg/65">{modelsHint}</p>
-          )}
+          {modelsHint && <p className="mt-1.5 text-caption text-fg/55">{modelsHint}</p>}
         </div>
 
         {hasActiveSessionMessages && current.id !== activeProviderId && (
-          <div className="rounded-xl p-3 bg-neutral-100 dark:bg-[#222222] text-xs text-fg/65">
-            继续这次对话时，历史消息会发给新服务。
+          <div className="rounded-md bg-s2/75 p-3 text-caption text-fg/65">
+            继续这次对话时，历史消息会发给新模型。
           </div>
         )}
 
         <details className="aura-group">
-          <summary className="aura-row cursor-pointer">高级</summary>
-          <label className="aura-row">
-            技能方式
-            <select className="aura-field w-auto" value={current.toolMode || ''}
-              onChange={(e) => updateCurrent({ toolMode: (e.target.value || undefined) as ProviderConfig['toolMode'] })}>
-              <option value="">自动</option><option value="prompt">兼容模式</option>
-              <option value="native">标准模式</option><option value="off">关闭</option>
-            </select>
-          </label>
+          <summary className="aura-row cursor-pointer text-subhead text-fg/65">高级</summary>
+          <div className="aura-row border-t border-hairline">
+            <span>技能调用方式</span>
+            <div className="max-w-[58%]">
+              <AuraSelectField
+                compact
+                title="技能调用方式"
+                value={current.toolMode || ''}
+                reduceMotion={reduceMotion}
+                options={[
+                  { value: '', label: '自动', description: '中转与识图自动用兼容协议' },
+                  { value: 'prompt', label: '兼容模式', description: '通用稳定，适合中转站' },
+                  { value: 'native', label: '标准模式', description: '官方原生函数调用' },
+                  { value: 'off', label: '关闭', description: '纯文字对话' }
+                ]}
+                onChange={(v) => updateCurrent({ toolMode: (v || undefined) as ProviderConfig['toolMode'] })}
+              />
+            </div>
+          </div>
         </details>
 
         {/* 测试连通性 */}
-        <div className="pt-2 border-t border-neutral-200 dark:border-neutral-800">
-          <div className="flex items-center justify-between gap-2">
-
-            <button
-              type="button"
-              disabled={testing}
-              onClick={() => void handleTest()}
-              className="min-h-[42px] px-4 rounded-xl border border-neutral-300 dark:border-neutral-700 text-xs font-medium inline-flex items-center gap-1.5"
-            >
-              {testing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-              <span>测试连接</span>
-            </button>
-          </div>
+        <div className="pt-2 border-t border-hairline">
+          <button
+            type="button"
+            disabled={testing}
+            onClick={() => void handleTest()}
+            className="aura-secondary min-h-10 text-subhead"
+          >
+            {testing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+            <span>测试连接</span>
+          </button>
 
           {testResult && (
-            <div className="mt-3 rounded-xl p-3.5 bg-[#F4F4F4] dark:bg-[#222222] text-xs space-y-2">
+            <div className="mt-3 aura-card space-y-2 text-subhead">
               <div className="flex flex-wrap items-center gap-3">
                 <span className="inline-flex items-center gap-1 font-medium">
                   {testResult.reachable ? (
-                    <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                    <CheckCircle2 className="w-4 h-4 text-success" />
                   ) : (
-                    <XCircle className="w-4 h-4 text-red-500" />
+                    <XCircle className="w-4 h-4 text-danger" />
                   )}
-                  服务可达：{testResult.reachable ? '已连通' : '未连通'}
+                  服务：{testResult.reachable ? '已连通' : '未连通'}
                 </span>
                 <span className="inline-flex items-center gap-1 font-medium">
                   {testResult.textTestOk ? (
-                    <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                    <CheckCircle2 className="w-4 h-4 text-success" />
                   ) : (
-                    <XCircle className="w-4 h-4 text-red-500" />
+                    <XCircle className="w-4 h-4 text-danger" />
                   )}
-                  文字测试：
-                  {testResult.textTestOk ? `通过 (${testResult.latencyMs} ms)` : '未通过'}
+                  回复：{testResult.textTestOk ? `通过 (${testResult.latencyMs} ms)` : '未通过'}
                 </span>
               </div>
-              <div className="font-medium">{testResult.humanMessage}</div>
-              <div className="text-fg/65">{testResult.nextStepHint}</div>
+              <div className="font-medium text-fg/90">{translatedFailure ? translatedFailure.title : testResult.humanMessage}</div>
+              <div className="text-caption text-fg/60">{translatedFailure ? translatedFailure.actionHint : testResult.nextStepHint}</div>
               {!testResult.textTestOk && (
                 <button
                   type="button"
                   onClick={() => void handleCopyDiag()}
-                  className="inline-flex items-center gap-1 min-h-[34px] px-2.5 rounded-lg bg-white dark:bg-[#171717] border border-neutral-200 dark:border-neutral-700 text-[11px]"
+                  className="aura-secondary min-h-8 px-3 text-caption"
                 >
                   <Copy className="w-3.5 h-3.5" />
-                  <span>{copiedDiag ? '已复制脱敏诊断' : '复制诊断信息（不含密钥）'}</span>
+                  <span>{copiedDiag ? '已复制脱敏诊断' : '复制诊断信息'}</span>
                 </button>
               )}
             </div>
@@ -549,7 +585,7 @@ export const ProviderModal: React.FC<ProviderModalProps> = ({
         </div>
 
         {formError && (
-          <div className="rounded-xl px-3.5 py-2.5 bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-300 text-xs">
+          <div className="rounded-md bg-danger/10 px-3.5 py-2.5 text-subhead text-danger">
             {formError}
           </div>
         )}

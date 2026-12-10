@@ -48,16 +48,16 @@ export function DrawerSidebar(props: Props) {
     if (event.key === 'Escape') { if (context) setContext(null); else onClose(); }
   }}>
     <motion.div aria-hidden="true" initial={{ opacity: 0 }} animate={{ opacity: 1 }} onClick={onClose}
-      className="absolute inset-0 bg-black/40" />
+      className="absolute inset-0 bg-[#141413]/35 backdrop-blur-[1.5px]" />
     <motion.aside aria-label="历史对话" role="dialog" aria-modal="true"
       initial={reduceMotion ? { opacity: 0 } : { x: '-100%' }} animate={{ opacity: 1, x: 0 }}
       transition={reduceMotion ? { duration: 0.15 } : { type: 'spring', stiffness: 380, damping: 38, mass: 0.9 }}
-      className="relative flex h-full w-[84vw] max-w-[340px] flex-col bg-s1 px-4 text-fg/90"
+      className="relative flex h-full w-[84vw] max-w-[336px] flex-col border-r border-hairline bg-canvas px-4 text-fg"
       style={{ paddingTop: 'calc(var(--safe-top) + 12px)', paddingBottom: 'max(var(--safe-bottom), 8px)' }}>
-      <label className="mb-4 flex min-h-10 shrink-0 items-center gap-2 rounded-full bg-s2 px-3 text-fg/55">
-        <Search size={17} />
-        <input type="search" aria-label="搜索历史" placeholder="搜索" value={searchQuery}
-          onChange={(e) => onSearchChange(e.target.value)} className="min-h-10 w-full bg-transparent text-body outline-none" />
+      <label className="mb-4 flex min-h-10 shrink-0 items-center gap-2 rounded-full border border-hairline bg-s1 px-3.5 text-faint">
+        <Search size={16} />
+        <input type="search" aria-label="搜索历史" placeholder="搜索对话" value={searchQuery}
+          onChange={(e) => onSearchChange(e.target.value)} className="min-h-10 w-full bg-transparent text-callout text-fg placeholder:text-faint outline-none" />
       </label>
       <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain">
         {groups.map(({ name, entries }) => entries.length > 0 && <section key={name}>
@@ -131,7 +131,7 @@ export function DrawerSidebar(props: Props) {
       </div>}
       {props.undo && <button type="button" className="aura-secondary mb-2 w-full" onClick={props.undo}>已删除 · 撤销</button>}
       <button type="button" aria-label="设置" onClick={() => { onClose(); props.onSettings(); }}
-        className="mt-2 flex min-h-14 shrink-0 items-center gap-3 border-t border-line/10 px-1 text-callout">
+        className="mt-2 flex min-h-14 shrink-0 items-center gap-3 border-t border-hairline px-1 text-callout">
         <span className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-s3 text-subhead font-semibold text-fg/80">
           {Array.from(props.userName)[0] || <UserRound size={17} />}
         </span>

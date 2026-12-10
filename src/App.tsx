@@ -13,8 +13,10 @@ import {
   Loader2,
   Menu,
   Mic,
-  Globe2,
   Plus,
+  Puzzle,
+  Quote,
+  SlidersHorizontal,
   SquarePen,
   Sparkles,
   Square,
@@ -64,6 +66,18 @@ import {
   requestedTool
 } from './utils/agentAndMemoryEngine';
 import { chooseToolMode, scanToolText, toolCapabilityKey, toolName, validateToolCalls, withPromptTools } from './utils/toolProtocol';
+import {
+  BUILTIN_PLUGINS,
+  PLUGINS_KV_KEY,
+  applyPluginsAfterResponse,
+  applyPluginsBeforeSend,
+  collectEnabledSlashCommands,
+  getRelayGuardConfig,
+  mergeWithBuiltInPlugins,
+  resolveCleanModelName,
+  translateRelayError,
+  type AuraPluginManifest
+} from './utils/pluginEngine';
 import { useAuraViewport } from './utils/useAuraViewport';
 import { AuraAvatar } from './components/AuraAvatar';
 import { MessageItem } from './components/MessageItem';
@@ -74,6 +88,8 @@ import { SpringModalSheet } from './components/SpringModalSheet';
 import { MemoryDrawerModal } from './components/MemoryDrawerModal';
 import { SkillsAndConnectorsModal } from './components/SkillsAndConnectorsModal';
 import { RoleEditorModal } from './components/RoleEditorModal';
+import { PluginsModal } from './components/PluginsModal';
+import { VoiceCallOverlay } from './components/VoiceCallOverlay';
 
 const DEFAULT_PROVIDER: ProviderConfig = {
   id: 'default-provider',
@@ -102,6 +118,7 @@ interface ActiveAgentRunContext {
   wireMessages: ApiWireMessage[];
   accumulatedToolSteps: ToolExecutionStep[];
   hopCount: number;
+  retryCount?: number;
   originalQuery: string;
   sourceNumbers: Map<string, number>;
   retriedForTool?: boolean;
@@ -187,10 +204,13 @@ export const App: React.FC = () => {
 
   const [skills, setSkills] = useState<SkillDefinition[]>(BUILTIN_SKILLS);
   const [mcpServers, setMcpServers] = useState<McpServerConfig[]>([]);
+  const [plugins, setPlugins] = useState<AuraPluginManifest[]>(BUILTIN_PLUGINS);
+  const [pluginErrors, setPluginErrors] = useState<Record<string, string>>({});
   const [hasEmailConfigured, setHasEmailConfigured] = useState(false);
 
-  // 输入草稿、多模态附件与语音状态
+  // 输入草稿、多模态附件、引用与语音状态
   const [draftText, setDraftText] = useState('');
+  const [quotedMessage, setQuotedMessage] = useState<{ role: 'user' | 'assistant'; text: string } | null>(null);
   const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
   const [attachmentBusy, setAttachmentBusy] = useState(false);
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
@@ -246,6 +266,7 @@ export const App: React.FC = () => {
   const [memoryModalOpen, setMemoryModalOpen] = useState(false);
   const [highlightMemoryId, setHighlightMemoryId] = useState<string | null>(null);
   const [skillsModalOpen, setSkillsModalOpen] = useState(false);
+  const [pluginsModalOpen, setPluginsModalOpen] = useState(false);
   const [roleEditorOpen, setRoleEditorOpen] = useState(false);
   const [editingRoleTarget, setEditingRoleTarget] = useState<RoleProfile | null>(null);
 
@@ -262,6 +283,7 @@ export const App: React.FC = () => {
   const settingsWritesRef = useRef(Promise.resolve());
   const toastTimerRef = useRef<number>();
   const mcpServersRef = useRef<McpServerConfig[]>([]);
+  const pluginsRef = useRef<AuraPluginManifest[]>(BUILTIN_PLUGINS);
   const settingsRef = useRef<AppSettings>(DEFAULT_SETTINGS);
   const providersRef = useRef<ProviderConfig[]>([DEFAULT_PROVIDER]);
 
@@ -279,6 +301,9 @@ export const App: React.FC = () => {
   useEffect(() => {
     mcpServersRef.current = mcpServers;
   }, [mcpServers]);
+  useEffect(() => {
+    pluginsRef.current = plugins;
+  }, [plugins]);
   useEffect(() => {
     providersRef.current = providers;
   }, [providers]);
@@ -467,6 +492,20 @@ export const App: React.FC = () => {
       } catch {
         // ignore
       }
+    }
+    const savedPluginsStr = await auraBridge.getKv(PLUGINS_KV_KEY);
+    if (savedPluginsStr) {
+      try {
+        const merged = mergeWithBuiltInPlugins(JSON.parse(savedPluginsStr));
+        setPlugins(merged);
+        pluginsRef.current = merged;
+      } catch {
+        setPlugins(BUILTIN_PLUGINS);
+        pluginsRef.current = BUILTIN_PLUGINS;
+      }
+    } else {
+      setPlugins(BUILTIN_PLUGINS);
+      pluginsRef.current = BUILTIN_PLUGINS;
     }
     const emailCfg = await auraBridge.getEmailConfig();
     setHasEmailConfigured(emailCfg.hasPassword);
@@ -711,11 +750,52 @@ export const App: React.FC = () => {
             return;
           }
 
+          // 中转站守护插件：首字节前遇 5xx / 429 / 超时 / 空流静默退避重连，避免重复输出已吐出的文字
+          if (!content && !reasoning && ev.status === 'error') {
+            const guard = getRelayGuardConfig(pluginsRef.current);
+            const translated = translateRelayError(ev.errorText || '');
+            const attempt = (run.retryCount || 0) + 1;
+            if (guard.autoRetryBeforeFirstToken && translated.retryable && attempt <= guard.maxRetries) {
+              run.retryCount = attempt;
+              const delayMs = Math.min(8000, 800 * Math.pow(2, attempt - 1) + Math.floor(Math.random() * 250));
+              await new Promise((resolve) => window.setTimeout(resolve, delayMs));
+              if (!disposed && agentRunRef.current === run && activeRequestIdRef.current === run.requestId) {
+                await startAgentTransport(run, undefined, true);
+              }
+              return;
+            }
+          }
+
           const missingReceipt = missingTool && !askingForDetails && ev.status === 'done';
           const unresolved = calls.length > 0 || (parsed.hasToolText && !content) || ev.status === 'streaming' || missingReceipt;
+          let finalContent = missingReceipt ? '' : content;
+          if (!unresolved && ev.status === 'done' && finalContent) {
+            const after = applyPluginsAfterResponse(pluginsRef.current, finalContent, {
+              roleName: 'Aura',
+              modelId: run.modelId
+            });
+            finalContent = after.content;
+            if (after.errors.length) {
+              setPluginErrors((prev) => {
+                const next = { ...prev };
+                for (const err of after.errors) next[err.pluginId] = err.message;
+                return next;
+              });
+            }
+          }
+          const finalError = unresolved
+            ? '这次技能没有完成，可以重试'
+            : ev.status === 'error' && ev.errorText
+            ? (() => {
+                const translated = translateRelayError(ev.errorText);
+                return translated.title === ev.errorText
+                  ? ev.errorText
+                  : `${translated.title} — ${translated.actionHint}`;
+              })()
+            : ev.errorText;
           const reply = updateReply(run.latest, {
-            content: missingReceipt ? '' : content, reasoning, status: unresolved ? 'error' : ev.status,
-            errorText: unresolved ? '这次技能没有完成，可以重试' : ev.errorText,
+            content: finalContent, reasoning, status: unresolved ? 'error' : ev.status,
+            errorText: finalError,
             toolSteps: run.accumulatedToolSteps
           });
           await finish(run, reply);
@@ -1017,9 +1097,27 @@ export const App: React.FC = () => {
     setSpeakingMsgId(null);
   };
 
+  // 通话中随时打断说话：立即停止 TTS / 生成流，解除静音并准备聆听
+  const handleInterruptCall = async () => {
+    triggerLightHaptic();
+    speechRequest.current++;
+    speechTarget.current = null;
+    setSpeakingMsgId(null);
+    await auraBridge.stopSpeaking().catch(() => {});
+    if (activeRequestIdRef.current) {
+      await handleStop();
+    }
+    setCallMuted(false);
+    setCallTranscript('');
+  };
+
   // 发送消息主流程
   const handleSend = async (directText?: string, byVoice = lastInputWasVoice) => {
-    const text = (directText ?? draftText).trim();
+    const rawInput = (directText ?? draftText).trim();
+    const quoteSnapshot = directText === undefined ? quotedMessage : null;
+    const text = quoteSnapshot && rawInput
+      ? `> ${quoteSnapshot.text.replace(/\s+/g, ' ').slice(0, 140)}\n\n${rawInput}`
+      : rawInput;
     const hasAtts = pendingAttachments.length > 0;
     if ((!text && !hasAtts) || activeRequestIdRef.current || launchesRef.current || attachmentBusy) return;
 
@@ -1040,7 +1138,7 @@ export const App: React.FC = () => {
 
     if (!sessionId) {
       sessionId = makeId('sess');
-      const rawTitleSource = text || pendingAttachments[0]?.name || '新对话';
+      const rawTitleSource = rawInput || text || pendingAttachments[0]?.name || '新对话';
       const title = rawTitleSource.replace(/\s+/g, ' ').slice(0, 18);
       const newSession: ChatSession = {
         id: sessionId,
@@ -1115,6 +1213,7 @@ export const App: React.FC = () => {
     const nextMessages = [...messages, userMsg, assistantMsg];
     setMessages(nextMessages);
     setDraftText('');
+    setQuotedMessage(null);
     setPendingAttachments([]);
     setActiveRequestId(reqId);
     activeRequestIdRef.current = reqId;
@@ -1122,7 +1221,7 @@ export const App: React.FC = () => {
     requestAnimationFrame(() => scrollToBottom(false));
     void auraBridge.listSessions(roleSnapshot.id, searchQuery).then(setSessions);
 
-    const sysPrompt = buildCacheFriendlySystemPrompt({
+    const baseSysPrompt = buildCacheFriendlySystemPrompt({
       role: roleSnapshot,
       settings,
       enabledSkills: skills,
@@ -1131,8 +1230,26 @@ export const App: React.FC = () => {
       currentQuery: text
     });
 
+    const pluginBefore = applyPluginsBeforeSend(pluginsRef.current, {
+      systemPrompt: baseSysPrompt,
+      userText: text,
+      roleName: roleSnapshot.name,
+      modelId: activeModelId
+    });
+    if (pluginBefore.errors.length) {
+      setPluginErrors((prev) => {
+        const next = { ...prev };
+        for (const err of pluginBefore.errors) next[err.pluginId] = err.message;
+        return next;
+      });
+    }
+    const sysPrompt = pluginBefore.systemPrompt;
+    const wireUserMsg = pluginBefore.userText !== text
+      ? { ...userMsg, content: pluginBefore.userText }
+      : userMsg;
+
     const wireMessages = buildTokenSavingWireMessages(
-      [...messages, userMsg],
+      [...messages, wireUserMsg],
       summaries,
       settings.timeAwareEnabled
     );
@@ -1162,7 +1279,8 @@ export const App: React.FC = () => {
       wireMessages,
       accumulatedToolSteps: [],
       hopCount: 0,
-      originalQuery: text,
+      retryCount: 0,
+      originalQuery: pluginBefore.userText,
       sourceNumbers: new Map(),
       mode: chooseToolMode(promptGateways.current.has(toolCapabilityKey(activeProvider, activeModelId)) && activeProvider.toolMode !== 'off'
         ? { ...activeProvider, toolMode: 'prompt' } : activeProvider, wireMessages, agentTools),
@@ -1211,7 +1329,7 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleRegenerate = async (targetMsg: ChatMessage) => {
+  const handleRegenerate = async (targetMsg: ChatMessage, overridePriorMessages?: ChatMessage[]) => {
     if (activeRequestIdRef.current || launchesRef.current || actionLocks.current.size || !activeSessionId) return;
     if (!isConfigured) {
       setProviderModalOpen(true);
@@ -1219,8 +1337,8 @@ export const App: React.FC = () => {
     }
 
     const msgIndex = messages.findIndex((m) => m.id === targetMsg.id);
-    if (msgIndex < 0) return;
-    const priorMessages = messages.slice(0, msgIndex);
+    if (msgIndex < 0 && !overridePriorMessages) return;
+    const priorMessages = overridePriorMessages ?? messages.slice(0, msgIndex);
     if (priorMessages.length === 0) return;
 
     triggerLightHaptic();
@@ -1275,7 +1393,7 @@ export const App: React.FC = () => {
 
     const lastUserText =
       [...priorMessages].reverse().find((m) => m.role === 'user')?.content || '';
-    const sysPrompt = buildCacheFriendlySystemPrompt({
+    const baseSysPrompt = buildCacheFriendlySystemPrompt({
       role: activeRole,
       settings,
       enabledSkills: skills,
@@ -1283,9 +1401,21 @@ export const App: React.FC = () => {
       summaries,
       currentQuery: lastUserText
     });
+    const pluginBefore = applyPluginsBeforeSend(pluginsRef.current, {
+      systemPrompt: baseSysPrompt,
+      userText: lastUserText,
+      roleName: activeRole.name,
+      modelId: activeModelId
+    });
+    const sysPrompt = pluginBefore.systemPrompt;
+    const adjustedPrior = pluginBefore.userText !== lastUserText
+      ? priorMessages.map((m, idx) =>
+          idx === priorMessages.length - 1 && m.role === 'user' ? { ...m, content: pluginBefore.userText } : m
+        )
+      : priorMessages;
 
     const wireMessages = buildTokenSavingWireMessages(
-      priorMessages,
+      adjustedPrior,
       summaries,
       settings.timeAwareEnabled
     );
@@ -1313,7 +1443,8 @@ export const App: React.FC = () => {
       wireMessages,
       accumulatedToolSteps: [],
       hopCount: 0,
-      originalQuery: lastUserText,
+      retryCount: 0,
+      originalQuery: pluginBefore.userText,
       sourceNumbers: new Map(),
       mode: chooseToolMode(promptGateways.current.has(toolCapabilityKey(activeProvider, activeModelId)) && activeProvider.toolMode !== 'off'
         ? { ...activeProvider, toolMode: 'prompt' } : activeProvider, wireMessages, agentTools),
@@ -1522,6 +1653,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     const closeTop = (event: Event) => {
       if (providerModalOpen) setProviderModalOpen(false);
+      else if (pluginsModalOpen) setPluginsModalOpen(false);
       else if (roleEditorOpen) setRoleEditorOpen(false);
       else if (skillsModalOpen) setSkillsModalOpen(false);
       else if (memoryModalOpen) setMemoryModalOpen(false);
@@ -1540,11 +1672,40 @@ export const App: React.FC = () => {
     };
     window.addEventListener('auraBack', closeTop);
     return () => window.removeEventListener('auraBack', closeTop);
-  }, [providerModalOpen, roleEditorOpen, skillsModalOpen, memoryModalOpen, rolePanelOpen, plusMenuOpen, appearanceModalOpen, drawerOpen, callMode, recordingVoice]);
+  }, [providerModalOpen, pluginsModalOpen, roleEditorOpen, skillsModalOpen, memoryModalOpen, rolePanelOpen, plusMenuOpen, appearanceModalOpen, drawerOpen, callMode, recordingVoice]);
 
   const updateSettings = (patch: Partial<AppSettings>) => {
     void persistSettings({ ...settingsRef.current, ...patch }, providersRef.current)
       .catch(() => showToast('设置暂未保存'));
+  };
+
+  const handleUpdatePlugins = async (next: AuraPluginManifest[]) => {
+    setPlugins(next);
+    pluginsRef.current = next;
+    await auraBridge.putKv(PLUGINS_KV_KEY, JSON.stringify(next));
+  };
+
+  const handleQuoteMessage = (msg: ChatMessage) => {
+    const text = (msg.role === 'user' ? msg.content : scanToolText(msg.content).content).trim();
+    if (!text) return;
+    setQuotedMessage({ role: msg.role, text });
+    textareaRef.current?.focus();
+  };
+
+  const handleEditUserMessage = async (targetMsg: ChatMessage, nextText: string) => {
+    if (!nextText.trim() || activeRequestIdRef.current || launchesRef.current || !activeSessionId) return;
+    const idx = messages.findIndex((m) => m.id === targetMsg.id);
+    if (idx < 0) return;
+    const updatedUser: ChatMessage = { ...targetMsg, content: nextText, updatedAt: Date.now() };
+    await auraBridge.upsertMessage(updatedUser);
+    const updatedList = messages.map((m) => (m.id === targetMsg.id ? updatedUser : m));
+    setMessages(updatedList);
+    const nextAssistant = updatedList[idx + 1];
+    if (nextAssistant && nextAssistant.role === 'assistant') {
+      await handleRegenerate(nextAssistant, updatedList.slice(0, idx + 1));
+    } else {
+      showToast('已更新消息');
+    }
   };
 
   const doDelete = async (session: ChatSession) => {
@@ -1584,7 +1745,18 @@ export const App: React.FC = () => {
   const clockHour = new Date(shownTime).getHours();
   const greeting = (clockHour < 5 ? '夜深了' : clockHour < 11 ? '早上好' : clockHour < 14 ? '中午好' : clockHour < 19 ? '下午好' : '晚上好')
     + (settings.userName ? '，' + settings.userName : '');
-  const latestAssistantId = [...messages].reverse().find((m) => m.role === 'assistant')?.id;
+  const latestAssistant = [...messages].reverse().find((m) => m.role === 'assistant');
+  const latestAssistantId = latestAssistant?.id;
+  const latestAssistantPreview = latestAssistant ? scanToolText(latestAssistant.content).content.trim() : '';
+  const cleanModelLabel = resolveCleanModelName(activeModelId, plugins) || activeProvider.name || '未配置';
+  const enabledPluginCount = plugins.filter((p) => p.enabled).length;
+  const slashCommands = useMemo(() => collectEnabledSlashCommands(plugins), [plugins]);
+  const matchedSlashCommands = useMemo(() => {
+    if (!draftText.startsWith('/') || draftText.includes(' ') || draftText.includes('\n')) return [];
+    const q = draftText.toLowerCase();
+    return slashCommands.filter((c) => c.command.toLowerCase().startsWith(q)).slice(0, 5);
+  }, [draftText, slashCommands]);
+
   const renderAvatar = (size: 'hero' | 'header' | 'panel' | 'mini' | 'call' | 'float', shared = false) =>
     <AuraAvatar size={size} state={avatarMood} avatarType={activeRole.avatarType} roleName={activeRole.name}
       mediaUrl={heroMediaUrl} coverUrl={heroCoverUrl} audioLevel={activeLevel}
@@ -1617,7 +1789,7 @@ export const App: React.FC = () => {
   const elapsed = Math.floor(voiceElapsed / 60) + ':' + String(voiceElapsed % 60).padStart(2, '0');
   const callStatus = speakingMsgId ? '正在说…' : isStreaming || transcribingVoice ? '想一下…' : callMuted ? '已静音' : '正在听…';
 
-  if (!ready) return <div className="grid h-full place-items-center bg-canvas text-subhead text-fg/70" role="status">{toastBanner || 'Aura'}</div>;
+  if (!ready) return <div className="grid h-full place-items-center bg-canvas text-subhead text-fg/65" role="status">{toastBanner || 'Aura'}</div>;
 
   return <MotionConfig reducedMotion={reduceMotion ? 'always' : 'user'}>
     <LayoutGroup>
@@ -1630,25 +1802,25 @@ export const App: React.FC = () => {
           accept=".pdf,.docx,.xlsx,.xls,.csv,.txt,.md,.json,.py,.js,.ts,.tsx,.java,.c,.cpp,.html,.xml,.yaml,.yml,.log"
           onChange={(e) => void handleFilesSelected(e, false)} />
 
-        <header className="relative z-20 flex shrink-0 items-center justify-between bg-canvas/75 px-2 backdrop-blur-xl backdrop-saturate-150"
-          style={{ minHeight: 'calc(52px + var(--safe-top))', paddingTop: 'var(--safe-top)' }}>
-          <button type="button" aria-label="历史对话" className="aura-icon" onClick={() => setDrawerOpen(true)}><Menu size={22} /></button>
+        <header className="relative z-20 flex shrink-0 items-center justify-between bg-canvas/95 px-4 backdrop-blur-md md:px-6"
+          style={{ minHeight: 'calc(54px + var(--safe-top))', paddingTop: 'var(--safe-top)' }}>
+          <button type="button" aria-label="历史对话" className="aura-sunk-circle" onClick={() => setDrawerOpen(true)}><Menu size={19} /></button>
           {conversation && <button type="button" aria-label="Aura 角色面板" onClick={() => setRolePanelOpen(true)}
-            className="absolute left-1/2 top-[calc(var(--safe-top)+4px)] flex min-h-11 max-w-[64%] -translate-x-1/2 items-center gap-2 rounded-full px-2.5 active:bg-s2">
+            className="absolute left-1/2 top-[calc(var(--safe-top)+6px)] flex min-h-10 max-w-[64%] -translate-x-1/2 items-center gap-2 rounded-full px-3 transition-colors hover:bg-s2 active:bg-s3">
             {callMode !== 'full' && renderAvatar('header', callMode === 'closed')}
             <motion.span className="flex min-w-0 items-center gap-1" initial={{ opacity: 0 }} animate={{ opacity: 1 }}
-              transition={{ duration: .15, delay: reduceMotion ? 0 : .3 }}>
-              <span className="truncate text-headline">{activeRole.name}</span>
-              <ChevronDown size={13} className="shrink-0 text-fg/55" />
+              transition={{ duration: .15, delay: reduceMotion ? 0 : .22 }}>
+              <span className="aura-serif truncate text-[17px] font-bold text-fg">{activeRole.name}</span>
+              <ChevronDown size={13} className="shrink-0 text-faint" />
             </motion.span>
           </button>}
-          <button type="button" aria-label="新对话" className="aura-icon" onClick={handleNewChat}><SquarePen size={21} /></button>
-          <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-full h-4 bg-gradient-to-b from-canvas to-transparent" />
+          <button type="button" aria-label="新对话" className="aura-sunk-circle" onClick={handleNewChat}><SquarePen size={18} /></button>
+          <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-full h-5 bg-gradient-to-b from-canvas to-transparent" />
         </header>
 
         <main ref={scrollContainerRef} onScroll={handleScroll} onTouchStart={() => { scrollToEndUntil.current = 0; }}
-          onWheel={() => { scrollToEndUntil.current = 0; }} className="relative min-h-0 flex-1 overflow-y-auto px-5">
-          {conversation ? <div className="mx-auto flex w-full max-w-2xl flex-col gap-6 pb-4 pt-5">
+          onWheel={() => { scrollToEndUntil.current = 0; }} className="relative min-h-0 flex-1 overflow-y-auto px-5 sm:px-6 md:px-10">
+          {conversation ? <div className="mx-auto flex w-full max-w-[44rem] flex-col gap-6 pb-8 pt-4">
             {messages.map((msg, index) => {
               const preceding = messages.slice(0, index).reverse().find((m) => m.role === 'user');
               const imageHint = preceding?.attachments?.some((a) => a.kind === 'image');
@@ -1662,109 +1834,170 @@ export const App: React.FC = () => {
                 statusHint={imageHint ? '正在看图…' : docHint ? '正在读文件…' : '想一下…'} avatar={msg.status === 'streaming' ? renderAvatar('mini') : null}
                 onRegenerate={(m) => void handleRegenerate(m)} onSwitchVariant={(m, index) => void handleSwitchVariant(m, index)}
                 onToggleSpeak={(m) => void handleToggleSpeak(m)} onApproveAction={handleApproveAction} onOpenMemoryItem={openMemory}
-                onRevokeMemoryBadge={(m, id) => void handleRevokeMemoryBadge(m, id).catch(() => showToast('未能更新记忆'))} />;
+                onRevokeMemoryBadge={(m, id) => void handleRevokeMemoryBadge(m, id).catch(() => showToast('未能更新记忆'))}
+                onEditUserMessage={handleEditUserMessage} onQuoteMessage={handleQuoteMessage} />;
             })}
-          </div> : <section className="aura-home mx-auto flex min-h-full max-w-2xl flex-col items-center pb-4 text-center">
+          </div> : <section className="aura-home mx-auto flex min-h-full max-w-[38rem] flex-col items-center justify-center pb-6 text-center">
+            <p className="mb-4 text-caption text-faint tabular-nums">
+              {(() => {
+                const d = new Date(shownTime);
+                return `${d.getMonth() + 1} 月 ${d.getDate()} 日 · ${d.toLocaleDateString('zh-CN', { weekday: 'long' })}`;
+              })()}
+            </p>
             {callMode !== 'full' && <button type="button" aria-label="Aura 角色面板" className="aura-home-avatar relative rounded-full"
               onClick={() => setRolePanelOpen(true)}>{renderAvatar('hero', callMode === 'closed')}</button>}
-            <motion.h1 className="mt-[var(--hero-gap)] max-w-full whitespace-nowrap text-display"
+            <motion.h1 className="aura-serif mt-[var(--hero-gap)] max-w-full whitespace-nowrap text-[32px] leading-[1.28] text-fg"
               style={Array.from(greeting).length > 10
-                ? { fontSize: 'clamp(12px, calc((100vw - 46px) / ' + Array.from(greeting).length + '), 26px)' } : undefined}
+                ? { fontSize: 'clamp(18px, calc((100vw - 52px) / ' + Array.from(greeting).length + '), 32px)' } : undefined}
               initial={reduceMotion ? false : { opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }}>
               {greeting}
             </motion.h1>
-            {settings.enableCalendarTools && upcomingEvent ? <p className="aura-home-context mt-3 line-clamp-2 max-w-[280px] text-callout text-fg/65">
+            {settings.enableCalendarTools && upcomingEvent ? <p className="aura-home-context mt-2.5 line-clamp-2 max-w-[300px] text-callout text-muted">
               {new Date(upcomingEvent.startMs).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
               {' · '}{upcomingEvent.title}
-            </p> : nextMemory && <button type="button" className="aura-home-context mt-2 min-h-11 max-w-[280px] text-callout text-fg/60"
-              onClick={() => openMemory(nextMemory.id)}><span className="line-clamp-2">{nextMemory.content}</span></button>}
-            {!isConfigured && <button type="button" className="aura-secondary relative mt-5" onClick={() => setProviderModalOpen(true)}>连接模型</button>}
+            </p> : nextMemory ? <button type="button" className="aura-home-context mt-2 min-h-9 max-w-[310px] rounded-full px-3 text-callout text-muted transition-colors hover:bg-s2"
+              onClick={() => openMemory(nextMemory.id)}><span className="line-clamp-2">{nextMemory.content}</span></button> : (
+              <p className="aura-home-context mt-2 text-callout text-muted">{activeRole.tagline || '随时在侧，想聊什么都可以'}</p>
+            )}
+            {!isConfigured && <button type="button" className="aura-primary relative mt-6 px-6" onClick={() => setProviderModalOpen(true)}>连接对话模型</button>}
           </section>}
         </main>
 
         {offerVoicePack && <div className="pointer-events-none absolute inset-x-3 top-[calc(var(--safe-top)+56px)] z-[30] flex justify-center">
-          <div className="pointer-events-auto flex items-center gap-1 rounded-full border border-line/[.08] bg-s1/95 px-2 shadow-lg">
-            <button type="button" className="min-h-11 px-2 text-callout" onClick={() => { setOfferVoicePack(false); openSettings('voice'); }}>下载中文语音包</button>
-            <button type="button" className="aura-icon" aria-label="关闭语音提示" onClick={() => setOfferVoicePack(false)}><X size={16} /></button>
+          <div className="pointer-events-auto flex items-center gap-1 rounded-full border border-hairline bg-s1 px-3 shadow-sm">
+            <button type="button" className="min-h-10 px-2 text-subhead text-fg" onClick={() => { setOfferVoicePack(false); openSettings('voice'); }}>下载中文语音包</button>
+            <button type="button" className="aura-icon h-8 w-8" aria-label="关闭语音提示" onClick={() => setOfferVoicePack(false)}><X size={15} /></button>
           </div>
         </div>}
         {toastBanner && <div role="status" className="pointer-events-none absolute inset-x-3 top-[calc(var(--safe-top)+56px)] z-[65] flex justify-center">
-          <div className="max-w-[min(90%,500px)] rounded-full bg-fg/90 px-4 py-2 text-center text-subhead text-canvas">{toastBanner}</div>
+          <div className="max-w-[min(90%,500px)] rounded-full bg-fg px-4 py-2 text-center text-subhead text-canvas">{toastBanner}</div>
         </div>}
         {pendingDelete && !drawerOpen && <button type="button" className="aura-secondary z-20 mx-auto my-2" onClick={undoDelete}>已删除 · 撤销</button>}
-        {showScrollBottomBtn && <div className="relative z-20 flex shrink-0 justify-center">
+        {showScrollBottomBtn && <div className="relative z-20 flex shrink-0 justify-center pb-1">
           <motion.button type="button" aria-label="回到底部" initial={{ opacity: 0 }} animate={{ opacity: 1 }}
-            className="grid min-h-11 min-w-11 place-items-center rounded-full"
+            className="grid min-h-10 min-w-10 place-items-center rounded-full"
             onClick={() => scrollToBottom(!reduceMotion)}>
-            <motion.span layout className="flex h-9 min-w-9 items-center justify-center gap-1.5 rounded-full border border-line/[.1]
-              bg-s1/90 px-2 text-subhead text-fg/80 shadow-[0_4px_16px_rgba(0,0,0,.25)] backdrop-blur-xl">
-              <ArrowDown size={18} />{isStreaming && <span className="pr-1">新消息</span>}
+            <motion.span layout className="flex h-9 min-w-9 items-center justify-center gap-1.5 rounded-full border border-hairline bg-s1 px-2.5 text-subhead text-fg shadow-sm">
+              <ArrowDown size={16} />{isStreaming && <span className="pr-1">新消息</span>}
             </motion.span>
           </motion.button>
         </div>}
 
-        {explicitRememberDraft && <div className="aura-card z-20 mx-3 mb-2 grid grid-cols-[1fr_auto] items-center gap-2 sm:mx-auto sm:w-[min(95%,42rem)]">
-          <label className="flex min-w-0 items-center gap-2"><Sparkles size={16} className="shrink-0 text-accent" />
-            <input aria-label="要记住的内容" className="w-full bg-transparent text-callout" value={explicitRememberDraft.content}
+        {explicitRememberDraft && <div className="aura-card z-20 mx-5 mb-2 grid grid-cols-[1fr_auto] items-center gap-2 sm:mx-auto sm:w-[min(95%,44rem)]">
+          <label className="flex min-w-0 items-center gap-2"><span className="h-2 w-2 shrink-0 rounded-full bg-accent" />
+            <input aria-label="要记住的内容" className="w-full bg-transparent text-callout outline-none" value={explicitRememberDraft.content}
               onChange={(e) => setExplicitRememberDraft((p) => p ? { ...p, content: e.target.value } : p)} />
           </label>
           <div className="flex shrink-0 gap-1">
-            <button type="button" className="aura-icon" aria-label="忽略记忆" onClick={() => setExplicitRememberDraft(null)}><X size={17} /></button>
-            <button type="button" className="aura-primary px-3" onClick={() => void handleConfirmExplicitRemember().catch(() => showToast('未能保存记忆'))}>记住</button>
+            <button type="button" className="aura-icon h-9 w-9" aria-label="忽略记忆" onClick={() => setExplicitRememberDraft(null)}><X size={16} /></button>
+            <button type="button" className="aura-primary min-h-9 px-3.5 text-subhead" onClick={() => void handleConfirmExplicitRemember().catch(() => showToast('未能保存记忆'))}>记住</button>
           </div>
         </div>}
 
-        <footer className="relative z-20 shrink-0 px-3 pt-2" style={{ paddingBottom: 'max(var(--composer-bottom, 12px), var(--aura-bottom))' }}>
-          {!conversation && isConfigured && !recordingVoice && callMode === 'closed' && <div className="aura-home-context mx-auto mb-3 flex max-w-2xl gap-2 overflow-x-auto">
-            {[
-              ...(hasEmailConfigured ? [{ label: '查今天邮件', request: '看看今天的未读邮件，有重要内容的话给我摘要。' }] : []),
-              ...(settings.enableCalendarTools ? [{ label: '明天日程', request: '帮我看看明天有哪些日程' }] : []),
-              ...(settings.enableWebTools ? [{ label: '查点资料', request: '帮我查一下' }] : []),
-              { label: '随便聊聊', request: '我们随便聊聊吧' }
-            ].map(({ label, request }) => <button type="button" key={label} className="aura-secondary shrink-0 py-1.5"
-              onClick={() => { setDraftText(request); textareaRef.current?.focus(); }}>{label}</button>)}
+        <footer className="relative z-20 shrink-0 bg-canvas px-4 pt-2 sm:px-6 md:px-10" style={{ paddingBottom: 'max(var(--composer-bottom, 14px), var(--aura-bottom))' }}>
+          <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 bottom-full h-7 bg-gradient-to-t from-canvas to-transparent" />
+          {!conversation && isConfigured && !recordingVoice && callMode === 'closed' && <div className="aura-home-context mx-auto mb-3 max-w-[44rem]">
+            <div className="aura-group">
+              {[
+                ...(hasEmailConfigured ? [{ label: '查今天邮件', request: '看看今天的未读邮件，有重要内容的话给我摘要。' }] : []),
+                ...(settings.enableCalendarTools ? [{ label: '看看明天日程', request: '帮我看看明天有哪些日程' }] : []),
+                ...(settings.enableWebTools ? [{ label: '帮我查点最新资料', request: '帮我查一下' }] : []),
+                { label: '随便聊聊，放空一下', request: '我们随便聊聊吧' }
+              ].slice(0, 3).map(({ label, request }) => (
+                <button
+                  type="button"
+                  key={label}
+                  className="aura-row min-h-[48px] gap-3 active:bg-s2/65"
+                  onClick={() => { setDraftText(request); textareaRef.current?.focus(); }}
+                >
+                  <span className="flex items-center gap-3 text-callout text-fg">
+                    <Sparkles size={15} className="shrink-0 text-faint" />
+                    <span>{label}</span>
+                  </span>
+                </button>
+              ))}
+            </div>
           </div>}
+
+          {/* 插件斜杠指令联想托盘 */}
+          {matchedSlashCommands.length > 0 && (
+            <div className="mx-auto mb-2 max-w-[44rem] overflow-hidden rounded-[18px] border border-hairline bg-s1 p-1">
+              {matchedSlashCommands.map((cmd) => (
+                <button
+                  key={cmd.pluginId + cmd.command}
+                  type="button"
+                  onClick={() => {
+                    setDraftText(cmd.command + ' ');
+                    textareaRef.current?.focus();
+                  }}
+                  className="flex w-full items-center justify-between gap-3 rounded-[12px] px-3 py-2 text-left transition-colors hover:bg-s2 active:bg-s3"
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <code className="rounded bg-s2 px-1.5 py-0.5 font-mono text-caption font-semibold text-accent">{cmd.command}</code>
+                    <span className="truncate text-subhead font-medium text-fg">{cmd.label}</span>
+                  </span>
+                  {cmd.description && <span className="hidden truncate text-caption text-faint sm:inline">{cmd.description}</span>}
+                </button>
+              ))}
+            </div>
+          )}
+
           {callMode === 'float' && <motion.button type="button" aria-label="恢复语音通话" drag="x" dragConstraints={{ left: 0, right: 0 }}
             dragElastic={0.7} dragSnapToOrigin onDragEnd={(_, info) => {
               if (Math.abs(info.offset.x) > 38) setCallLeft(info.offset.x < 0);
             }} onClick={() => { callModeRef.current = 'full'; setCallMode('full'); }}
             className={'absolute bottom-full mb-3 rounded-full ' + (callLeft ? 'left-4' : 'right-4')}>{renderAvatar('float', true)}</motion.button>}
+
           <motion.div layout={!reduceMotion ? 'size' : false} transition={{ type: 'spring', stiffness: 500, damping: 35, mass: 0.8 }}
-            className="mx-auto max-w-2xl rounded-xl border border-line/[.06] bg-s1/85 p-1.5 backdrop-blur-2xl" style={{ boxShadow: 'var(--composer-shadow)' }}>
+            className="aura-composer mx-auto max-w-[44rem]">
+            {quotedMessage && (
+              <div className="mx-1.5 mb-1 mt-1 flex items-center gap-2 rounded-[12px] bg-s2 px-3 py-1.5 text-caption text-muted">
+                <Quote size={13} className="shrink-0 text-faint" />
+                <span className="min-w-0 flex-1 truncate">{quotedMessage.text}</span>
+                <button type="button" aria-label="取消引用" className="grid h-6 w-6 shrink-0 place-items-center rounded-full hover:bg-s3"
+                  onClick={() => setQuotedMessage(null)}><X size={13} /></button>
+              </div>
+            )}
             {!!pendingAttachments.length && <div className="no-scrollbar flex gap-2 overflow-x-auto px-1.5 pb-1 pt-1.5">
               {pendingAttachments.map((att) => (
-                <div key={att.id} className="relative h-14 shrink-0 overflow-hidden rounded-sm bg-s2">
+                <div key={att.id} className="relative h-14 shrink-0 overflow-hidden rounded-[12px] border border-hairline bg-s2">
                   {att.kind === 'image' ? <img src={att.previewUrl || resolveRenderableMediaUrl(att.mediaRelPath, filesDirPath)} alt={att.name} className="h-14 w-14 object-cover" /> :
-                    <div className="flex h-14 w-[160px] items-center gap-1.5 pl-2 pr-5"><FileText size={16} className="shrink-0 text-fg/55" />
+                    <div className="flex h-14 w-[160px] items-center gap-1.5 pl-2 pr-5"><FileText size={16} className="shrink-0 text-faint" />
                       <div className="min-w-0">
                         <p className="truncate text-caption">{att.name}</p>
-                        <p className="text-caption text-fg/55">{Math.max(1, Math.round(att.sizeBytes / 1024))} KB</p>
+                        <p className="text-caption text-faint">{Math.max(1, Math.round(att.sizeBytes / 1024))} KB</p>
                       </div>
                     </div>}
-                  <button type="button" aria-label="移除附件" className="absolute right-1 top-1 grid h-[18px] w-[18px] place-items-center rounded-full bg-black/60 text-white"
+                  <button type="button" aria-label="移除附件" className="absolute right-1 top-1 grid h-[18px] w-[18px] place-items-center rounded-full bg-fg/80 text-canvas"
                     onClick={() => setPendingAttachments((list) => list.filter((a) => a.id !== att.id))}><X size={11} /></button>
                 </div>
               ))}
             </div>}
-            {recordingVoice && callMode === 'closed' ? <div className="flex min-h-11 items-center gap-1">
-              <button type="button" aria-label="取消听写" className="aura-icon" onClick={() => void handleCancelVoiceInput()}><X size={22} /></button>
+            {recordingVoice && callMode === 'closed' ? <div className="flex min-h-11 items-center gap-1.5 px-1">
+              <button type="button" aria-label="取消听写" className="aura-sunk-circle h-9 w-9" onClick={() => void handleCancelVoiceInput()}><X size={18} /></button>
               {waves}
-              <span aria-live="off" className="shrink-0 text-caption text-fg/55 tabular-nums">{elapsed}</span>
-              <button type="button" aria-label="结束听写" className="aura-icon bg-fg/90 text-canvas" onClick={() => void handleFinishVoiceInput()}><Check size={21} /></button>
-            </div> : <div className="flex min-h-11 items-end gap-1">
-              <button type="button" aria-label="添加附件" className="aura-icon" disabled={attachmentBusy}
+              <span aria-live="off" className="shrink-0 text-caption text-faint tabular-nums">{elapsed}</span>
+              <button type="button" aria-label="结束听写" className="grid h-10 w-10 shrink-0 place-items-center rounded-full bg-fg text-canvas" onClick={() => void handleFinishVoiceInput()}><Check size={19} /></button>
+            </div> : <div className="flex min-h-11 items-end gap-1.5 px-0.5">
+              <button type="button" aria-label="添加附件或快捷开关" className="aura-sunk-circle mb-0.5 h-9 w-9" disabled={attachmentBusy}
                 onClick={() => setPlusMenuOpen((value) => !value)}>
-                {attachmentBusy ? <Loader2 size={22} className="animate-spin" /> : <Plus size={22} />}
+                {attachmentBusy ? <Loader2 size={18} className="animate-spin" /> : <Plus size={19} />}
               </button>
               <textarea ref={textareaRef} rows={1} aria-label="问问 Aura" placeholder="问问 Aura"
-                className="min-h-11 min-w-0 flex-1 resize-none bg-transparent py-2.5 text-[max(16px,1rem)] leading-6 placeholder:text-fg/45 focus-visible:outline-none"
-                value={draftText} onChange={(e) => setDraftText(e.target.value)} />
+                className="min-h-10 min-w-0 flex-1 resize-none bg-transparent px-1 py-2 text-[max(16px,1rem)] leading-6 text-fg placeholder:text-faint focus-visible:outline-none"
+                value={draftText} onChange={(e) => setDraftText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && window.innerWidth >= 768 && hasDraftPayload && !isStreaming) {
+                    e.preventDefault();
+                    void handleSend();
+                  }
+                }} />
               <AnimatePresence initial={false} mode="popLayout">
                 {!isStreaming && !hasDraftPayload && <motion.button key="mic" type="button" aria-label="语音输入"
                   initial={{ opacity: 0, scale: .85 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0, scale: .85, pointerEvents: 'none' }}
-                  className="aura-icon" disabled={voiceStarting || transcribingVoice || callMode !== 'closed'}
+                  className="aura-sunk-circle mb-0.5 h-9 w-9" disabled={voiceStarting || transcribingVoice || callMode !== 'closed'}
                   onClick={() => void handleStartVoiceInput()}>
-                  {voiceStarting || transcribingVoice ? <Loader2 size={19} className="animate-spin" /> : <Mic size={21} />}
+                  {voiceStarting || transcribingVoice ? <Loader2 size={17} className="animate-spin" /> : <Mic size={18} />}
                 </motion.button>}
               </AnimatePresence>
               <motion.button layout type="button" aria-label={isStreaming ? '停止生成' : hasDraftPayload ? '发送消息' : '语音通话'}
@@ -1772,27 +2005,38 @@ export const App: React.FC = () => {
                   if (hasDraftPayload && document.activeElement === textareaRef.current) event.preventDefault();
                 }}
                 disabled={!isStreaming && (sendGuard || transcribingVoice || (hasDraftPayload && attachmentBusy))}
-                whileTap={reduceMotion ? undefined : { scale: .94 }} className="aura-icon relative text-canvas"
+                whileTap={reduceMotion ? undefined : { scale: .94 }} className="relative mb-0.5 grid h-10 w-10 shrink-0 place-items-center rounded-full bg-fg text-canvas disabled:opacity-35"
                 onClick={() => { if (isStreaming) void handleStop(); else if (hasDraftPayload) void handleSend(); else openCall(); }}>
-                <span className="absolute inset-1 rounded-full bg-fg/90" />
-                {isStreaming && <span className="aura-orbit absolute inset-0.5 rounded-full border-[1.5px] border-accent border-b-transparent border-l-transparent" />}
-                <span className="relative">{isStreaming ? <Square size={13} fill="currentColor" /> :
-                  hasDraftPayload ? <ArrowUp size={22} /> : <AudioLines size={20} />}</span>
+                {isStreaming && <span className="aura-orbit absolute -inset-0.5 rounded-full border-[1.5px] border-accent border-b-transparent border-l-transparent" />}
+                <span className="relative">{isStreaming ? <Square size={12} fill="currentColor" /> :
+                  hasDraftPayload ? <ArrowUp size={20} /> : <AudioLines size={18} />}</span>
               </motion.button>
             </div>}
           </motion.div>
         </footer>
 
-        <SpringModalSheet open={plusMenuOpen} title="添加" reduceMotion={reduceMotion} onClose={() => setPlusMenuOpen(false)}>
-          <div className="grid grid-cols-3 gap-2">
+        <SpringModalSheet open={plusMenuOpen} title="添加与快捷切换" reduceMotion={reduceMotion} onClose={() => setPlusMenuOpen(false)}>
+          <div className="grid grid-cols-3 gap-2.5">
             {([
               ['相册', ImageIcon, imageInputRef], ['拍照', Camera, cameraInputRef], ['文件', FileUp, docInputRef]
             ] as const).map(([label, Icon, ref]) => <button type="button" key={label}
-              className="grid min-h-[72px] w-full place-items-center rounded-md bg-s2 px-2 py-3 text-callout active:bg-s3"
-              onClick={() => detachPicker(ref)}><Icon size={22} />{label}</button>)}
+              className="grid min-h-[76px] w-full place-items-center gap-1 rounded-md border border-hairline bg-s1 px-2 py-3 text-subhead font-medium text-fg/90 active:bg-s2"
+              onClick={() => detachPicker(ref)}><Icon size={21} />{label}</button>)}
           </div>
-          <div className="aura-group mt-3"><ToggleRow label="联网搜索" checked={settings.enableWebTools}
-            onChange={(enableWebTools) => updateSettings({ enableWebTools })} /></div>
+          <div className="aura-group mt-3.5 divide-y divide-hairline">
+            <ToggleRow label="联网搜索" checked={settings.enableWebTools}
+              onChange={(enableWebTools) => updateSettings({ enableWebTools })} />
+            <SettingRow
+              label="切换模型"
+              value={cleanModelLabel}
+              onClick={() => { setPlusMenuOpen(false); setProviderModalOpen(true); }}
+            />
+            <SettingRow
+              label="插件与规则"
+              value={`${enabledPluginCount} 个启用`}
+              onClick={() => { setPlusMenuOpen(false); setPluginsModalOpen(true); }}
+            />
+          </div>
         </SpringModalSheet>
 
         <DrawerSidebar open={drawerOpen} sessions={sessions.filter((s) => s.id !== pendingDelete?.id)}
@@ -1808,31 +2052,43 @@ export const App: React.FC = () => {
           }}
           onDeleteSession={queueDelete} undo={pendingDelete ? undoDelete : undefined} />
 
-        <SpringModalSheet open={rolePanelOpen} title="角色" tall reduceMotion={reduceMotion} onClose={() => setRolePanelOpen(false)}>
-          <div className="pb-5 pt-4 text-center">
+        <SpringModalSheet open={rolePanelOpen} title={activeRole.name} tall reduceMotion={reduceMotion} onClose={() => setRolePanelOpen(false)}>
+          <div className="pb-5 pt-3 text-center">
             {renderAvatar('panel')}
-            <p className="mt-4 text-title">{activeRole.name}</p>
+            <p className="mt-4 font-serif text-title">{activeRole.name}</p>
             {activeRole.tagline && <p className="mt-1 text-callout text-fg/60">{activeRole.tagline}</p>}
           </div>
-          <div className="aura-group divide-y divide-line/[.06]">
+          <div className="aura-group divide-y divide-hairline">
+            <SettingRow label="当前模型" value={cleanModelLabel} onClick={() => { setRolePanelOpen(false); setProviderModalOpen(true); }} />
+            <SettingRow label="插件中心" value={`${enabledPluginCount} 个启用`} onClick={() => { setRolePanelOpen(false); setPluginsModalOpen(true); }} />
             <SettingRow label="记忆" value={activeMemories.length} onClick={() => openMemory()} />
             <SettingRow label="形象与性格" onClick={() => openEditor(activeRole)} />
             <SettingRow label="声音" onClick={() => { setRolePanelOpen(false); openSettings('voice'); }} />
           </div>
-          <p className="mb-2 mt-5 text-subhead text-fg/55">切换角色</p>
-          <div className="flex flex-wrap gap-2">
-            {roles.map((role) => <button type="button" key={role.id} aria-pressed={role.id === activeRole.id}
-              className={'aura-secondary ' + (role.id === activeRole.id ? 'bg-accent/15 text-accent' : '')}
-              onClick={() => { setRolePanelOpen(false); void handleSelectRole(role.id); }}>{role.name}</button>)}
-            <button type="button" className="aura-icon bg-s2" aria-label="新角色" onClick={() => openEditor(null)}><Plus size={20} /></button>
-          </div>
+          {roles.length > 0 && (
+            <>
+              <div className="mb-2 mt-5 flex items-center justify-between px-1">
+                <p className="text-caption font-medium text-fg/50">其他角色</p>
+                <button type="button" className="inline-flex min-h-8 items-center gap-1 rounded-full bg-s2 px-3 text-caption text-fg/75 active:bg-s3"
+                  onClick={() => openEditor(null)}><Plus size={13} /> 新建</button>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {roles.map((role) => <button type="button" key={role.id} aria-pressed={role.id === activeRole.id}
+                  className={'min-h-10 rounded-full border px-3.5 text-subhead transition-colors ' + (role.id === activeRole.id ? 'border-fg/25 bg-s2 font-semibold text-fg' : 'border-hairline bg-s1 text-fg/70 active:bg-s2')}
+                  onClick={() => { setRolePanelOpen(false); void handleSelectRole(role.id); }}>{role.name}</button>)}
+              </div>
+            </>
+          )}
         </SpringModalSheet>
 
-        <SettingsCenter open={appearanceModalOpen} settings={settings} providers={providers} budget={budgetStats} count={activeMemories.length}
+        <SettingsCenter open={appearanceModalOpen} settings={settings} providers={providers} budget={budgetStats}
+          count={activeMemories.length} pluginCount={enabledPluginCount}
           email={hasEmailConfigured} reduceMotion={reduceMotion} initial={appearanceInitialTab} onUpdate={updateSettings}
           onClose={() => setAppearanceModalOpen(false)} onOpenModel={() => setProviderModalOpen(true)}
           onPickFile={() => { setAppearanceModalOpen(false); docInputRef.current?.click(); }}
-          onOpenMemory={() => openMemory()} onOpenSkills={() => setSkillsModalOpen(true)} onEditRole={(section) => openEditor(activeRole, section)}
+          onOpenMemory={() => openMemory()} onOpenSkills={() => setSkillsModalOpen(true)}
+          onOpenPlugins={() => setPluginsModalOpen(true)}
+          onEditRole={(section) => openEditor(activeRole, section)}
           onRestored={reloadAllStateFromDb} busyWithChat={isStreaming || sendGuard}
           onDeleteChats={async () => {
             const all = await auraBridge.listSessions(activeRole.id);
@@ -1843,7 +2099,7 @@ export const App: React.FC = () => {
           }} />
 
         <ProviderModal open={providerModalOpen} providers={providers} activeProviderId={settings.activeProviderId}
-          hasActiveSessionMessages={conversation} reduceMotion={reduceMotion} onClose={() => setProviderModalOpen(false)}
+          hasActiveSessionMessages={conversation} plugins={plugins} reduceMotion={reduceMotion} onClose={() => setProviderModalOpen(false)}
           onSaveProviders={async (nextList, nextActiveId, nextKeyMap) => {
             const explicitNative = nextList.find((p) => p.id === nextActiveId && p.toolMode === 'native');
             if (explicitNative) {
@@ -1872,34 +2128,47 @@ export const App: React.FC = () => {
             }
           }}
           onClose={() => setMemoryModalOpen(false)} />
+
         <SkillsAndConnectorsModal open={skillsModalOpen} settings={settings} skills={skills} mcpServers={mcpServers}
           onUpdateSettings={(next) => updateSettings(next)}
           onUpdateSkills={async (next) => { setSkills(next); await auraBridge.putKv('skills_v2', JSON.stringify(next)); }}
           onUpdateMcpServers={async (next) => { setMcpServers(next); await auraBridge.putKv('mcp_servers_v2', JSON.stringify(next)); }}
           onEmailStatusChanged={setHasEmailConfigured} onClose={() => setSkillsModalOpen(false)} />
 
+        <PluginsModal
+          open={pluginsModalOpen}
+          plugins={plugins}
+          runtimeErrors={pluginErrors}
+          reduceMotion={reduceMotion}
+          onUpdatePlugins={(next) => void handleUpdatePlugins(next)}
+          onClose={() => setPluginsModalOpen(false)}
+        />
+
         <RoleEditorModal open={roleEditorOpen} role={editingRoleTarget} providers={providers} filesDirPath={filesDirPath}
           reduceMotion={reduceMotion} initial={roleEditorSection} onSave={handleSaveRole} onDelete={handleDeleteRole}
           onClose={() => setRoleEditorOpen(false)} />
 
-        {callMode === 'full' && <div role="dialog" aria-modal="true" aria-label="语音通话"
-          className="absolute inset-0 z-[45] flex flex-col bg-[#08080a] px-5 text-white/90"
-          style={{ paddingTop: 'var(--safe-top)', paddingBottom: 'max(16px, var(--safe-bottom))' }}>
-          <header className="flex justify-end"><button type="button" aria-label="收起通话" className="aura-icon text-white/80"
-            onClick={() => { callModeRef.current = 'float'; setCallMode('float'); }}><ChevronDown size={26} /></button></header>
-          <div className="flex min-h-0 flex-1 flex-col items-center justify-center">
-            {renderAvatar('call', true)}
-            <p aria-live="polite" className="mt-8 text-title">{callStatus}</p>
-            {callTranscript && <p className="mt-2 max-w-[90%] text-center text-callout text-white/65 line-clamp-2">{callTranscript}</p>}
-            {toastBanner && <p role="status" className="mt-3 text-center text-caption text-white/65">{toastBanner}</p>}
-          </div>
-          <div className="flex flex-wrap justify-center gap-5 pb-5 pt-3">
-            <button type="button" aria-label={callMuted ? '取消静音' : '静音'} aria-pressed={callMuted} className="aura-icon h-14 w-14 bg-white/10 text-white/85"
-              onClick={() => { if (!callMuted) void handleCancelVoiceInput(); setCallMuted(!callMuted); }}><Mic size={23} /></button>
-            <button type="button" aria-label="结束通话" className="aura-icon h-14 w-14 bg-[#d7434a] text-white" onClick={() => closeCall()}><X size={24} /></button>
-            <button type="button" aria-label="转文字" className="aura-icon h-14 w-14 bg-white/10 text-white/85" onClick={() => closeCall(true)}><FileText size={22} /></button>
-          </div>
-        </div>}
+        {callMode === 'full' && (
+          <VoiceCallOverlay
+            roleName={activeRole.name}
+            statusLabel={callStatus}
+            transcript={callTranscript}
+            assistantPreview={latestAssistantPreview}
+            toastBanner={toastBanner}
+            muted={callMuted}
+            speaking={Boolean(speakingMsgId)}
+            thinking={isStreaming || transcribingVoice}
+            listening={recordingVoice}
+            audioLevel={activeLevel}
+            reduceMotion={reduceMotion}
+            avatar={renderAvatar('call', true)}
+            onMinimize={() => { callModeRef.current = 'float'; setCallMode('float'); }}
+            onToggleMute={() => { if (!callMuted) void handleCancelVoiceInput(); setCallMuted(!callMuted); }}
+            onInterrupt={() => void handleInterruptCall()}
+            onSwitchToText={() => closeCall(true)}
+            onHangUp={() => closeCall()}
+          />
+        )}
       </div>
     </LayoutGroup>
   </MotionConfig>;
