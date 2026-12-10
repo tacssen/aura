@@ -1,0 +1,16 @@
+node_modules
+dist
+releases/
+*.apk
+*.aab
+android/.gradle
+android/app/build
+android/build
+android/local.properties
+keystore/*.jks
+keystore/*.keystore
+keystore/signing.properties
+.env
+.env.*
+!.env.example
+*.log
