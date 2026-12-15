@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { BookOpen, Ellipsis, Lock, Plus, Search, Star } from 'lucide-react';
 import type { MemoryCategory, MemoryItem, RoleProfile } from '../types';
 import { SpringModalSheet } from './SpringModalSheet';
+import { AuraSelectField } from './AuraControls';
 
 const categoryNames: Record<MemoryCategory, string> = {
   about_me: '关于我', preference: '偏好', recent: '近况', agreement: '约定'
@@ -64,12 +65,21 @@ export function MemoryDrawerModal({ open, role, memories, highlightMemoryId, not
     {editing ? <div className="space-y-4">
       <label className="block text-callout">内容<textarea rows={5} className="aura-field mt-1"
         value={editing.content} onChange={(e) => setEditing({ ...editing, content: e.target.value })} /></label>
-      <label className="aura-row rounded-md bg-s2">分类
-        <select className="aura-field w-auto" value={editing.category}
-          onChange={(e) => setEditing({ ...editing, category: e.target.value as MemoryCategory })}>
-          {Object.entries(categoryNames).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
-        </select>
-      </label>
+      <div className="aura-row rounded-md bg-s2/75">
+        <span>分类</span>
+        <div className="max-w-[60%]">
+          <AuraSelectField
+            compact
+            title="记忆分类"
+            value={editing.category}
+            options={(Object.entries(categoryNames) as Array<[MemoryCategory, string]>).map(([id, name]) => ({
+              value: id,
+              label: name
+            }))}
+            onChange={(category) => setEditing({ ...editing, category })}
+          />
+        </div>
+      </div>
       {editing.sourceQuote && <blockquote className="rounded-md bg-s2 px-4 py-3 text-callout text-fg/65">{editing.sourceQuote}</blockquote>}
       <div className="grid grid-cols-2 gap-2">
         <button type="button" className="aura-secondary" onClick={() => setEditing(null)}>返回</button>
@@ -88,12 +98,12 @@ export function MemoryDrawerModal({ open, role, memories, highlightMemoryId, not
       <div className="no-scrollbar my-3 flex gap-1.5 overflow-x-auto pb-1">
         {([['all', '全部'], ['starred', '星标'], ...Object.entries(categoryNames)] as [typeof filter, string][])
           .map(([id, text]) => <button key={id} type="button" aria-pressed={filter === id} onClick={() => setFilter(id)}
-            className={'min-h-8 shrink-0 rounded-full px-3.5 text-subhead ' + (filter === id ? 'bg-fg/95 text-canvas' : 'bg-fg/[.06] text-fg/70')}>{text}</button>)}
+            className={'min-h-8 shrink-0 rounded-full border px-3.5 text-subhead transition-colors ' + (filter === id ? 'border-fg/25 bg-s2 font-semibold text-fg' : 'border-hairline bg-s1 text-fg/65 active:bg-s2')}>{text}</button>)}
       </div>
       {!filtered.length && <div className="grid min-h-40 place-items-center text-callout text-fg/55">
         <div className="flex flex-col items-center gap-2"><BookOpen size={22} />{query ? '没有找到记忆' : '还没有记忆'}</div>
       </div>}
-      {filtered.length > 0 && <div className="aura-group divide-y divide-line/[.08]">
+      {filtered.length > 0 && <div className="aura-group divide-y divide-hairline">
         {filtered.map((m) => <article key={m.id}
           onTouchStart={(event) => {
             const touch = event.touches[0];
@@ -119,7 +129,7 @@ export function MemoryDrawerModal({ open, role, memories, highlightMemoryId, not
             </button>
             <button type="button" aria-label={m.starred ? '取消星标' : '星标'} aria-pressed={m.starred}
               className="aura-icon" disabled={busy} onClick={() => void perform({ ...m, starred: !m.starred, userLocked: !m.starred || m.userLocked })}>
-              <Star size={19} className={m.starred ? 'fill-current text-fg/95' : ''} />
+              <Star size={19} className={m.starred ? 'fill-current text-accent' : ''} />
             </button>
             <button type="button" aria-label="记忆操作" aria-expanded={actions === m.id} className="aura-icon"
               onClick={() => setActions((current) => current === m.id ? null : m.id)}><Ellipsis size={18} /></button>

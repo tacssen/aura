@@ -8,6 +8,7 @@ import { avatarPalette, createAvatarLoop, locateFace, openImage } from '../utils
 import { SpringModalSheet } from './SpringModalSheet';
 import { AvatarCropEditor } from './AvatarCropEditor';
 import { AuraAvatar } from './AuraAvatar';
+import { AuraSelectField } from './AuraControls';
 
 const videoKey = 'video-bailian';
 
@@ -153,7 +154,7 @@ export function RoleEditorModal({ open, role, providers, filesDirPath, reduceMot
             {profile.avatarType !== 'default' && <button className="aura-secondary" type="button" disabled={busy || !!jobId}
               onClick={() => patch({ avatarType: 'default', avatarFace: undefined, avatarColor: undefined, avatarMediaPath: '', avatarCoverPath: '' })}>默认头像</button>}
           </div>
-          {cover && (profile.avatarType === 'image' || jobId) && <div className="aura-group divide-y divide-line/[0.06]">
+          {cover && (profile.avatarType === 'image' || jobId) && <div className="aura-group divide-y divide-hairline">
             <button type="button" className="aura-row justify-start" disabled={busy || !!jobId}
               onClick={() => void work(async () => {
                 const loop = await createAvatarLoop(cover, profile.avatarFace);
@@ -205,14 +206,26 @@ export function RoleEditorModal({ open, role, providers, filesDirPath, reduceMot
             maxLength={70} onChange={(e) => patch({ tagline: e.target.value })} /></label>
           <label className="block text-callout">性格<textarea rows={6} className="aura-field mt-1"
             value={profile.prompt} onChange={(e) => patch({ prompt: e.target.value })} /></label>
-          <details><summary className="aura-row cursor-pointer">高级</summary><div className="space-y-2">
-            <label className="block text-callout">对话接口<select className="aura-field mt-1" value={profile.defaultProviderId || ''}
-              onChange={(e) => patch({ defaultProviderId: e.target.value || undefined })}>
-              <option value="">跟随设置</option>
-              {providers.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-            </select></label>
-            <label className="block text-callout">对话模型<input className="aura-field mt-1" value={profile.defaultModelId || ''}
-              onChange={(e) => patch({ defaultModelId: e.target.value || undefined })} /></label>
+          <details className="aura-group"><summary className="aura-row cursor-pointer text-subhead text-fg/65">高级</summary><div className="space-y-3 border-t border-hairline p-4">
+            <div className="space-y-1.5 text-callout">
+              <span className="text-caption text-fg/60">对话接口</span>
+              <AuraSelectField
+                title="选择角色对话接口"
+                value={profile.defaultProviderId || ''}
+                reduceMotion={reduceMotion}
+                options={[
+                  { value: '', label: '跟随设置' },
+                  ...providers.map((p) => ({ value: p.id, label: p.name }))
+                ]}
+                onChange={(v) => patch({ defaultProviderId: v || undefined })}
+              />
+            </div>
+            <label className="block space-y-1.5 text-callout">
+              <span className="text-caption text-fg/60">对话模型</span>
+              <input className="aura-field" value={profile.defaultModelId || ''}
+                placeholder="留空则跟随接口默认模型"
+                onChange={(e) => patch({ defaultModelId: e.target.value || undefined })} />
+            </label>
           </div></details>
         </>}
         {notice && <p role="status" className="text-callout text-fg/65">{notice}</p>}

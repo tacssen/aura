@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import {
+  CalendarDays,
   CheckCircle2,
   FileUp,
   Globe,
@@ -8,7 +9,6 @@ import {
   Mail,
   Plug,
   Plus,
-  Sparkles,
   Trash2
 } from 'lucide-react';
 import type { AppSettings, McpServerConfig, SkillDefinition } from '../types';
@@ -40,7 +40,6 @@ export const SkillsAndConnectorsModal: React.FC<SkillsAndConnectorsModalProps> =
 }) => {
   const [tab, setTab] = useState<'connectors' | 'skills' | 'mcp'>('connectors');
 
-  // 邮箱连接状态
   const [emailAddr, setEmailAddr] = useState('');
   const [appPassword, setAppPassword] = useState('');
   const [savedEmailMask, setSavedEmailMask] = useState('');
@@ -48,14 +47,12 @@ export const SkillsAndConnectorsModal: React.FC<SkillsAndConnectorsModalProps> =
   const [testingEmail, setTestingEmail] = useState(false);
   const [emailFeedback, setEmailFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
 
-  // 新建自定义 Skill 状态
   const [creatingSkill, setCreatingSkill] = useState(false);
   const [skillName, setSkillName] = useState('');
   const [skillDesc, setSkillDesc] = useState('');
   const [skillBody, setSkillBody] = useState('');
   const skillFileRef = useRef<HTMLInputElement | null>(null);
 
-  // 新建 MCP 服务状态
   const [addingMcp, setAddingMcp] = useState(false);
   const [mcpName, setMcpName] = useState('');
   const [mcpUrl, setMcpUrl] = useState('');
@@ -82,11 +79,11 @@ export const SkillsAndConnectorsModal: React.FC<SkillsAndConnectorsModalProps> =
   const handleSaveAndTestEmail = async () => {
     const cleanEmail = emailAddr.trim();
     if (!cleanEmail) {
-      setEmailFeedback({ ok: false, msg: '请填写你的邮箱地址（如 xxx@gmail.com）' });
+      setEmailFeedback({ ok: false, msg: '请填写邮箱地址' });
       return;
     }
     if (!appPassword.trim() && !hasSavedPwd) {
-      setEmailFeedback({ ok: false, msg: '请粘贴 16 位应用专用密码或邮箱授权码' });
+      setEmailFeedback({ ok: false, msg: '请填入应用专用密码或授权码' });
       return;
     }
     setTestingEmail(true);
@@ -111,14 +108,13 @@ export const SkillsAndConnectorsModal: React.FC<SkillsAndConnectorsModalProps> =
     }
   };
 
-  // 导入本地 SKILL.md 文件（自动解析 YAML frontmatter 中的 name / description）
   const handleImportSkillMd = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
     const raw = await file.text();
     let parsedName = file.name.replace(/\.md$/i, '');
-    let parsedDesc = '从本地导入的自定义技能';
+    let parsedDesc = '本地导入的技能';
     let body = raw.trim();
 
     const fmMatch = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/);
@@ -147,7 +143,7 @@ export const SkillsAndConnectorsModal: React.FC<SkillsAndConnectorsModalProps> =
     const newSkill: SkillDefinition = {
       id: `skill_${Date.now()}`,
       name: skillName.trim(),
-      description: skillDesc.trim() || '自定义工作流技能',
+      description: skillDesc.trim() || '自定义技能',
       instructions: skillBody.trim(),
       enabled: true,
       createdAt: Date.now()
@@ -163,7 +159,7 @@ export const SkillsAndConnectorsModal: React.FC<SkillsAndConnectorsModalProps> =
     setMcpError('');
     const cleanUrl = mcpUrl.trim();
     if (!mcpName.trim() || !cleanUrl) {
-      setMcpError('请填写服务名称与 MCP Streamable-HTTP URL');
+      setMcpError('请填写服务名称与地址');
       return;
     }
     const id = `mcp_${Date.now()}`;
@@ -172,12 +168,7 @@ export const SkillsAndConnectorsModal: React.FC<SkillsAndConnectorsModalProps> =
       if (mcpToken.trim()) {
         await auraBridge.saveApiKey(`mcp_${id}`, mcpToken.trim());
       }
-      const rpcList = {
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'tools/list',
-        params: {}
-      };
+      const rpcList = { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} };
       const res = await auraBridge.callMcpServer({
         serverId: id,
         serverUrl: cleanUrl,
@@ -185,7 +176,7 @@ export const SkillsAndConnectorsModal: React.FC<SkillsAndConnectorsModalProps> =
         rpcBodyJson: JSON.stringify(rpcList)
       });
       if (!res.ok) {
-        throw new Error(`MCP 服务返回 HTTP ${res.statusCode}`);
+        throw new Error(`服务返回 HTTP ${res.statusCode}`);
       }
       const parsed = JSON.parse(res.body || '{}');
       const remoteTools = Array.isArray(parsed?.result?.tools)
@@ -219,20 +210,20 @@ export const SkillsAndConnectorsModal: React.FC<SkillsAndConnectorsModalProps> =
   return (
     <SpringModalSheet
       open={open}
-      title="外部连接与 Skill 技能中心"
-      subtitle="连接 Gmail 邮箱、联网搜索、系统日历、SKILL.md 与 MCP 生态"
-      maxWidthClass="sm:max-w-2xl"
+      title="邮箱与技能"
+      tall
+      maxWidthClass="sm:max-w-xl"
       reduceMotion={settings.reduceMotion}
       onClose={onClose}
     >
       <div className="space-y-4">
-        {/* 顶部三栏弹簧胶囊切换 */}
-        <div className="grid grid-cols-3 p-1 rounded-2xl bg-[#F4F4F4] dark:bg-[#222222]">
+        {/* 顶部三栏分段胶囊 */}
+        <div className="grid grid-cols-3 rounded-[12px] bg-s2 p-1">
           {(
             [
-              { id: 'connectors', label: '内置连接器' },
-              { id: 'skills', label: 'SKILL 技能包' },
-              { id: 'mcp', label: 'MCP 扩展' }
+              { id: 'connectors', label: '连接' },
+              { id: 'skills', label: '技能包' },
+              { id: 'mcp', label: 'MCP' }
             ] as const
           ).map((item) => {
             const active = tab === item.id;
@@ -241,17 +232,15 @@ export const SkillsAndConnectorsModal: React.FC<SkillsAndConnectorsModalProps> =
                 key={item.id}
                 type="button"
                 onClick={() => setTab(item.id)}
-                className={`relative min-h-[40px] rounded-xl text-xs font-semibold transition-colors ${
-                  active
-                    ? 'text-[#0D0D0D] dark:text-white'
-                    : 'text-fg/65'
+                className={`relative min-h-9 rounded-[9px] text-subhead transition-colors ${
+                  active ? 'text-fg font-semibold' : 'text-fg/55'
                 }`}
               >
                 {active && (
                   <motion.span
                     layoutId="skills-modal-tab-pill"
-                    transition={{ type: 'spring', stiffness: 450, damping: 35 }}
-                    className="absolute inset-0 rounded-xl bg-white dark:bg-[#333333] shadow-sm"
+                    transition={{ type: 'spring', stiffness: 460, damping: 36 }}
+                    className="absolute inset-0 rounded-[9px] bg-s1 shadow-sm"
                   />
                 )}
                 <span className="relative z-10">{item.label}</span>
@@ -260,69 +249,59 @@ export const SkillsAndConnectorsModal: React.FC<SkillsAndConnectorsModalProps> =
           })}
         </div>
 
-        {/* Tab 1：Gmail 邮箱、联网搜索、系统日历 */}
+        {/* Tab 1：邮箱、联网与日程 */}
         {tab === 'connectors' && (
           <div className="space-y-4">
-            {/* Gmail / 通用邮箱加密直连卡片 */}
-            <div className="rounded-2xl p-4 bg-[#F9F9F9] dark:bg-[#1E1E1E] border border-neutral-200/80 dark:border-neutral-800 space-y-3">
+            <div className="aura-card space-y-3">
               <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <Mail className="w-4 h-4" />
-                  <span className="text-sm font-semibold">
-                    邮箱
+                <div className="flex items-center gap-2.5">
+                  <span className="grid h-8 w-8 place-items-center rounded-full bg-s2 text-fg/75">
+                    <Mail size={16} />
                   </span>
+                  <span className="text-callout font-semibold">邮箱</span>
                 </div>
                 <input
-                  type="checkbox" role="switch"
+                  type="checkbox"
+                  role="switch"
+                  aria-label="启用邮箱"
                   checked={settings.enableEmailTools}
-                  onChange={(e) =>
-                    onUpdateSettings({ ...settings, enableEmailTools: e.target.checked })
-                  }
+                  onChange={(e) => onUpdateSettings({ ...settings, enableEmailTools: e.target.checked })}
                   className="aura-switch"
                 />
               </div>
 
-
-
-              <div className="space-y-2">
+              <div className="space-y-2.5">
                 <input
                   type="email"
                   value={emailAddr}
                   onChange={(e) => setEmailAddr(e.target.value)}
-                  placeholder="邮箱地址（如 yourname@gmail.com）"
-                  className="w-full min-h-[44px] px-3.5 rounded-xl bg-white dark:bg-[#141414] border border-neutral-200 dark:border-neutral-800 text-xs outline-none"
+                  placeholder="邮箱地址（如 name@gmail.com）"
+                  className="aura-field min-h-[44px]"
                 />
                 <input
                   type="password"
                   value={appPassword}
                   onChange={(e) => setAppPassword(e.target.value)}
-                  placeholder={
-                    hasSavedPwd
-                      ? `已加密保存密码 (${savedEmailMask})，留空保持不变`
-                      : '谷歌 16 位「应用专用密码」或国内邮箱授权码'
-                  }
-                  className="w-full min-h-[44px] px-3.5 rounded-xl bg-white dark:bg-[#141414] border border-neutral-200 dark:border-neutral-800 text-xs outline-none"
+                  placeholder={hasSavedPwd ? `已加密保存 (${savedEmailMask})，留空保持不变` : '应用专用密码或授权码'}
+                  className="aura-field min-h-[44px]"
                 />
               </div>
 
-              <div className="text-[11px] text-fg/65 bg-[#F1F1F1] dark:bg-[#161616] rounded-xl p-2.5 leading-relaxed">
-                Gmail 获取 16 位专用密码方法：打开 Google 账号设置 → 安全性 → 开启「两步验证」→ 搜索「应用专用密码 (App Passwords)」生成一串 16 位字母填入即可。
-              </div>
+              <details className="text-caption text-fg/55">
+                <summary className="cursor-pointer select-none py-1 text-fg/65">如何获取 Gmail 应用专用密码？</summary>
+                <p className="mt-1.5 rounded-sm bg-s2/75 p-2.5 leading-relaxed">
+                  打开 Google 账号安全性 → 开启两步验证 → 搜索「应用专用密码」生成 16 位字母填入即可。也支持 QQ / 163 / Outlook 授权码。
+                </p>
+              </details>
 
               <div className="flex items-center justify-between gap-2 pt-1">
                 {emailFeedback ? (
-                  <span
-                    className={`text-xs flex-1 ${
-                      emailFeedback.ok
-                        ? 'text-emerald-600 dark:text-emerald-400'
-                        : 'text-red-500'
-                    }`}
-                  >
+                  <span className={`text-caption flex-1 ${emailFeedback.ok ? 'text-success' : 'text-danger'}`}>
                     {emailFeedback.msg}
                   </span>
                 ) : (
-                  <span className="text-[11px] text-fg/65">
-                    {hasSavedPwd ? '当前已绑定邮箱密钥' : '尚未绑定'}
+                  <span className="text-caption text-fg/55">
+                    {hasSavedPwd ? '已绑定并加密保存' : '尚未绑定'}
                   </span>
                 )}
 
@@ -330,176 +309,150 @@ export const SkillsAndConnectorsModal: React.FC<SkillsAndConnectorsModalProps> =
                   type="button"
                   disabled={testingEmail}
                   onClick={() => void handleSaveAndTestEmail()}
-                  className="shrink-0 min-h-[42px] px-4 rounded-full bg-[#0D0D0D] text-white dark:bg-[#ECECEC] dark:text-[#0D0D0D] text-xs font-semibold inline-flex items-center gap-1.5"
+                  className="aura-primary min-h-10 px-4 text-subhead"
                 >
-                  {testingEmail ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                  )}
-                  <span>保存并测试收件箱</span>
+                  {testingEmail ? <Loader2 size={15} className="animate-spin" /> : <CheckCircle2 size={15} />}
+                  <span>保存并测试</span>
                 </button>
               </div>
             </div>
 
-            {/* 联网搜索与日历开关 */}
-            <label className="flex items-center justify-between gap-3 p-4 rounded-2xl bg-[#F9F9F9] dark:bg-[#1E1E1E] border border-neutral-200/80 dark:border-neutral-800">
-              <div className="flex items-start gap-2.5">
-                <Globe className="w-4 h-4 mt-0.5 shrink-0" />
-                <div>
-                  <div className="text-xs font-semibold">实时联网搜索与网页全文深读</div>
-                  <div className="text-[11px] text-fg/65 mt-0.5">
-                    允许 Aura 自动搜索实时信息或直接点开你发来的网页链接阅读全文
-                  </div>
-                </div>
-              </div>
-              <input
-                type="checkbox" role="switch"
-                checked={settings.enableWebTools}
-                onChange={(e) =>
-                  onUpdateSettings({ ...settings, enableWebTools: e.target.checked })
-                }
-                className="w-4 h-4 shrink-0 accent-[#0D0D0D] dark:accent-white"
-              />
-            </label>
+            <div className="aura-group divide-y divide-hairline">
+              <label className="aura-row">
+                <span className="flex min-w-0 items-center gap-3">
+                  <span className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-s2 text-fg/75">
+                    <Globe size={16} />
+                  </span>
+                  <span className="min-w-0">
+                    <span className="block text-callout font-medium">联网搜索与读网页</span>
+                    <span className="block text-caption text-fg/55">自动查询最新资讯或阅读发来的链接</span>
+                  </span>
+                </span>
+                <input
+                  type="checkbox"
+                  role="switch"
+                  checked={settings.enableWebTools}
+                  onChange={(e) => onUpdateSettings({ ...settings, enableWebTools: e.target.checked })}
+                  className="aura-switch"
+                />
+              </label>
 
-            <label className="flex items-center justify-between gap-3 p-4 rounded-2xl bg-[#F9F9F9] dark:bg-[#1E1E1E] border border-neutral-200/80 dark:border-neutral-800">
-              <div className="flex items-start gap-2.5">
-                <Sparkles className="w-4 h-4 mt-0.5 shrink-0" />
-                <div>
-                  <div className="text-xs font-semibold">系统日历日程联动</div>
-                  <div className="text-[11px] text-fg/65 mt-0.5">
-                    对话中一句话生成日程确认卡，点击直接写入平板/手机自带日历提醒
-                  </div>
-                </div>
-              </div>
-              <input
-                type="checkbox" role="switch"
-                checked={settings.enableCalendarTools}
-                onChange={(e) =>
-                  onUpdateSettings({ ...settings, enableCalendarTools: e.target.checked })
-                }
-                className="w-4 h-4 shrink-0 accent-[#0D0D0D] dark:accent-white"
-              />
-            </label>
+              <label className="aura-row">
+                <span className="flex min-w-0 items-center gap-3">
+                  <span className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-s2 text-fg/75">
+                    <CalendarDays size={16} />
+                  </span>
+                  <span className="min-w-0">
+                    <span className="block text-callout font-medium">系统日历与闹钟</span>
+                    <span className="block text-caption text-fg/55">对话中一键创建日程确认卡和提醒</span>
+                  </span>
+                </span>
+                <input
+                  type="checkbox"
+                  role="switch"
+                  checked={settings.enableCalendarTools}
+                  onChange={(e) => onUpdateSettings({ ...settings, enableCalendarTools: e.target.checked })}
+                  className="aura-switch"
+                />
+              </label>
+            </div>
           </div>
         )}
 
-        {/* Tab 2：SKILL.md 技能包管理 */}
+        {/* Tab 2：SKILL.md 技能包 */}
         {tab === 'skills' && (
-          <div className="space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="text-xs text-fg/65">
-                开启的技能规范会自动挂载给 Aura，兼容社区标准 `SKILL.md` 文件导入
-              </p>
-              <div className="flex items-center gap-2">
-                <input
-                  ref={skillFileRef}
-                  type="file"
-                  accept=".md,.txt,text/markdown,text/plain"
-                  onChange={(e) => void handleImportSkillMd(e)}
-                  className="hidden"
-                />
-                <button
-                  type="button"
-                  onClick={() => skillFileRef.current?.click()}
-                  className="min-h-[38px] px-3 rounded-full bg-s2 text-xs font-medium inline-flex items-center gap-1.5"
-                >
-                  <FileUp className="w-3.5 h-3.5" />
-                  <span>导入 SKILL.md</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setCreatingSkill((v) => !v)}
-                  className="min-h-[38px] px-3.5 rounded-full bg-[#0D0D0D] text-white dark:bg-[#ECECEC] dark:text-[#0D0D0D] text-xs font-semibold inline-flex items-center gap-1"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>新建技能</span>
-                </button>
-              </div>
+          <div className="space-y-3.5">
+            <input
+              ref={skillFileRef}
+              type="file"
+              accept=".md,.txt,text/markdown,text/plain"
+              onChange={(e) => void handleImportSkillMd(e)}
+              className="hidden"
+            />
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => skillFileRef.current?.click()}
+                className="aura-secondary flex-1 min-h-10 text-subhead"
+              >
+                <FileUp size={15} />
+                <span>导入 SKILL.md</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setCreatingSkill((v) => !v)}
+                className="aura-primary flex-1 min-h-10 text-subhead"
+              >
+                <Plus size={15} />
+                <span>新建技能</span>
+              </button>
             </div>
 
             {creatingSkill && (
-              <div className="rounded-2xl p-3.5 bg-[#F9F9F9] dark:bg-[#202020] border border-neutral-200 dark:border-neutral-800 space-y-2.5">
+              <div className="aura-card space-y-2.5">
                 <input
                   type="text"
                   value={skillName}
                   onChange={(e) => setSkillName(e.target.value)}
-                  placeholder="技能名称（如：合同排雷专家 / 英语口语陪练）"
-                  className="w-full min-h-[40px] px-3 rounded-xl bg-white dark:bg-[#141414] text-xs outline-none border border-neutral-200 dark:border-neutral-700"
+                  placeholder="技能名称（如：合同审阅 / 英语陪练）"
+                  className="aura-field"
                 />
                 <input
                   type="text"
                   value={skillDesc}
                   onChange={(e) => setSkillDesc(e.target.value)}
-                  placeholder="简短用途说明"
-                  className="w-full min-h-[40px] px-3 rounded-xl bg-white dark:bg-[#141414] text-xs outline-none border border-neutral-200 dark:border-neutral-700"
+                  placeholder="简短说明"
+                  className="aura-field"
                 />
                 <textarea
                   rows={4}
                   value={skillBody}
                   onChange={(e) => setSkillBody(e.target.value)}
-                  placeholder="粘贴或编写该技能的执行步骤与规则…"
-                  className="w-full p-3 rounded-xl bg-white dark:bg-[#141414] text-xs outline-none border border-neutral-200 dark:border-neutral-700 resize-none"
+                  placeholder="编写技能步骤与规范…"
+                  className="aura-field"
                 />
                 <div className="flex justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setCreatingSkill(false)}
-                    className="min-h-[36px] px-3 rounded-full text-xs border border-neutral-300 dark:border-neutral-700"
-                  >
+                  <button type="button" onClick={() => setCreatingSkill(false)} className="aura-secondary min-h-9 px-3.5 text-subhead">
                     取消
                   </button>
-                  <button
-                    type="button"
-                    onClick={handleCreateCustomSkill}
-                    className="min-h-[36px] px-4 rounded-full bg-[#0D0D0D] text-white dark:bg-[#ECECEC] dark:text-[#0D0D0D] text-xs font-semibold"
-                  >
-                    添加技能
+                  <button type="button" onClick={handleCreateCustomSkill} className="aura-primary min-h-9 px-4 text-subhead">
+                    添加
                   </button>
                 </div>
               </div>
             )}
 
-            <div className="space-y-2">
+            <div className="aura-group divide-y divide-hairline">
               {skills.map((sk) => (
-                <div
-                  key={sk.id}
-                  className="rounded-2xl p-3.5 bg-[#F9F9F9] dark:bg-[#1E1E1E] border border-neutral-200/70 dark:border-neutral-800 flex items-start justify-between gap-3"
-                >
+                <div key={sk.id} className="flex items-start justify-between gap-3 px-4 py-3.5">
                   <div className="min-w-0">
-                    <div className="text-xs font-semibold flex items-center gap-2">
+                    <div className="flex items-center gap-2 text-callout font-medium text-fg/90">
                       <span>{sk.name}</span>
                       {sk.builtIn && (
-                        <span className="px-1.5 py-0.5 rounded bg-neutral-200/80 dark:bg-neutral-800 text-[10px] font-normal">
-                          内置
-                        </span>
+                        <span className="rounded-full bg-s2 px-2 py-0.5 text-[10px] text-fg/55">内置</span>
                       )}
                     </div>
-                    <p className="text-[11.5px] text-fg/65 mt-1 leading-relaxed">
-                      {sk.description}
-                    </p>
+                    <p className="mt-0.5 text-caption leading-relaxed text-fg/60">{sk.description}</p>
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex items-center gap-1.5 shrink-0">
                     {!sk.builtIn && (
                       <button
                         type="button"
+                        aria-label="删除技能"
                         onClick={() => onUpdateSkills(skills.filter((s) => s.id !== sk.id))}
-                        className="p-1.5 text-[#676767] hover:text-red-500"
+                        className="aura-icon h-9 w-9 text-fg/55 hover:text-danger"
                       >
-                        <Trash2 className="w-4 h-4" />
+                        <Trash2 size={16} />
                       </button>
                     )}
                     <input
-                      type="checkbox" role="switch"
+                      type="checkbox"
+                      role="switch"
+                      aria-label={`开关 ${sk.name}`}
                       checked={sk.enabled}
                       onChange={(e) =>
-                        onUpdateSkills(
-                          skills.map((s) =>
-                            s.id === sk.id ? { ...s, enabled: e.target.checked } : s
-                          )
-                        )
+                        onUpdateSkills(skills.map((s) => (s.id === sk.id ? { ...s, enabled: e.target.checked } : s)))
                       }
                       className="aura-switch"
                     />
@@ -510,106 +463,96 @@ export const SkillsAndConnectorsModal: React.FC<SkillsAndConnectorsModalProps> =
           </div>
         )}
 
-        {/* Tab 3：外部 MCP 服务连接器 */}
+        {/* Tab 3：MCP 扩展 */}
         {tab === 'mcp' && (
-          <div className="space-y-3">
+          <div className="space-y-3.5">
             <div className="flex items-center justify-between gap-2">
-              <p className="text-xs text-fg/65">
-                支持标准 Streamable-HTTP MCP 端点（如 Composio / Zapier MCP / 自建服务，可用于 OAuth 方式连接 Google Workspace、Notion、GitHub 等）
-              </p>
+              <p className="text-caption text-fg/60">连接远程 MCP 工具服务，拓展外部应用能力</p>
               <button
                 type="button"
                 onClick={() => setAddingMcp((v) => !v)}
-                className="shrink-0 min-h-[38px] px-3.5 rounded-full bg-[#0D0D0D] text-white dark:bg-[#ECECEC] dark:text-[#0D0D0D] text-xs font-semibold inline-flex items-center gap-1"
+                className="aura-primary min-h-9 shrink-0 px-3.5 text-subhead"
               >
-                <Plus className="w-3.5 h-3.5" />
-                <span>添加 MCP</span>
+                <Plus size={15} />
+                <span>添加</span>
               </button>
             </div>
 
             {addingMcp && (
-              <div className="rounded-2xl p-3.5 bg-[#F9F9F9] dark:bg-[#202020] border border-neutral-200 dark:border-neutral-800 space-y-2.5">
+              <div className="aura-card space-y-2.5">
                 <input
                   type="text"
                   value={mcpName}
                   onChange={(e) => setMcpName(e.target.value)}
-                  placeholder="连接名称（如：Notion / Google Calendar MCP）"
-                  className="w-full min-h-[40px] px-3 rounded-xl bg-white dark:bg-[#141414] text-xs outline-none border border-neutral-200 dark:border-neutral-700"
+                  placeholder="服务名称（如：Notion / GitHub）"
+                  className="aura-field"
                 />
                 <input
                   type="url"
                   value={mcpUrl}
                   onChange={(e) => setMcpUrl(e.target.value)}
                   placeholder="https://mcp.example.com/mcp"
-                  className="w-full min-h-[40px] px-3 rounded-xl bg-white dark:bg-[#141414] text-xs outline-none border border-neutral-200 dark:border-neutral-700"
+                  className="aura-field"
                 />
                 <input
                   type="password"
                   value={mcpToken}
                   onChange={(e) => setMcpToken(e.target.value)}
-                  placeholder="可选：Bearer 鉴权密钥（将存入本机 Keystore）"
-                  className="w-full min-h-[40px] px-3 rounded-xl bg-white dark:bg-[#141414] text-xs outline-none border border-neutral-200 dark:border-neutral-700"
+                  placeholder="鉴权密钥（可选，仅存本机加密库）"
+                  className="aura-field"
                 />
-                {mcpError && <p className="text-xs text-red-500">{mcpError}</p>}
+                {mcpError && <p className="text-caption text-danger">{mcpError}</p>}
                 <div className="flex justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setAddingMcp(false)}
-                    className="min-h-[38px] px-3 rounded-full text-xs border border-neutral-300 dark:border-neutral-700"
-                  >
+                  <button type="button" onClick={() => setAddingMcp(false)} className="aura-secondary min-h-9 px-3.5 text-subhead">
                     取消
                   </button>
                   <button
                     type="button"
                     disabled={Boolean(syncingMcpId)}
                     onClick={() => void handleAddAndDiscoverMcp()}
-                    className="min-h-[38px] px-4 rounded-full bg-[#0D0D0D] text-white dark:bg-[#ECECEC] dark:text-[#0D0D0D] text-xs font-semibold inline-flex items-center gap-1.5"
+                    className="aura-primary min-h-9 px-4 text-subhead"
                   >
-                    {syncingMcpId && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                    <span>连接并拉取工具</span>
+                    {syncingMcpId && <Loader2 size={14} className="animate-spin" />}
+                    <span>连接</span>
                   </button>
                 </div>
               </div>
             )}
 
             {mcpServers.length === 0 ? (
-              <div className="py-10 text-center text-xs text-fg/65">
-                暂未添加外部 MCP 服务。点击右上角「添加 MCP」即可扩展任意第三方工具。
+              <div className="aura-card py-10 text-center text-subhead text-fg/55">
+                还没有外部 MCP 服务
               </div>
             ) : (
-              <div className="space-y-2">
+              <div className="aura-group divide-y divide-hairline">
                 {mcpServers.map((srv) => (
-                  <div
-                    key={srv.id}
-                    className="rounded-2xl p-3.5 bg-[#F9F9F9] dark:bg-[#1E1E1E] border border-neutral-200/70 dark:border-neutral-800 flex items-center justify-between gap-3"
-                  >
+                  <div key={srv.id} className="flex items-center justify-between gap-3 px-4 py-3.5">
                     <div className="min-w-0">
-                      <div className="text-xs font-semibold flex items-center gap-1.5">
-                        <Plug className="w-3.5 h-3.5" />
-                        <span>{srv.name}</span>
+                      <div className="flex items-center gap-2 text-callout font-medium">
+                        <Plug size={15} className="shrink-0 text-fg/60" />
+                        <span className="truncate">{srv.name}</span>
                       </div>
-                      <div className="text-[11px] text-fg/65 truncate mt-0.5">
-                        已发现 {srv.cachedTools?.length || 0} 个工具 · {srv.url}
+                      <div className="mt-0.5 truncate text-caption text-fg/55">
+                        {srv.cachedTools?.length || 0} 个工具 · {srv.url}
                       </div>
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex items-center gap-1.5 shrink-0">
                       <button
                         type="button"
-                        onClick={() =>
-                          onUpdateMcpServers(mcpServers.filter((x) => x.id !== srv.id))
-                        }
-                        className="p-1.5 text-[#676767] hover:text-red-500"
+                        aria-label="删除 MCP 服务"
+                        onClick={() => onUpdateMcpServers(mcpServers.filter((x) => x.id !== srv.id))}
+                        className="aura-icon h-9 w-9 text-fg/55 hover:text-danger"
                       >
-                        <Trash2 className="w-4 h-4" />
+                        <Trash2 size={16} />
                       </button>
                       <input
-                        type="checkbox" role="switch"
+                        type="checkbox"
+                        role="switch"
+                        aria-label={`开关 ${srv.name}`}
                         checked={srv.enabled}
                         onChange={(e) =>
                           onUpdateMcpServers(
-                            mcpServers.map((x) =>
-                              x.id === srv.id ? { ...x, enabled: e.target.checked } : x
-                            )
+                            mcpServers.map((x) => (x.id === srv.id ? { ...x, enabled: e.target.checked } : x))
                           )
                         }
                         className="aura-switch"

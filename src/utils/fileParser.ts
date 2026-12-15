@@ -1,6 +1,3 @@
-import mammoth from 'mammoth';
-import { extractText, getDocumentProxy } from 'unpdf';
-import * as XLSX from 'xlsx';
 import { Capacitor } from '@capacitor/core';
 import type { AvatarMediaType, ChatAttachment } from '../types';
 import { auraBridge } from '../bridge/auraNative';
@@ -71,6 +68,7 @@ export async function processImageAttachment(
 
 /**
  * 解析本地上传的任意文档文件（PDF / Word .docx / Excel .xlsx .csv / TXT / Markdown / 代码）
+ * 重型解析库按需动态懒加载，避免拖慢 App 冷启动。
  */
 export async function processDocumentAttachment(file: File): Promise<ChatAttachment> {
   if (file.size > 25 * 1024 * 1024) {
@@ -82,6 +80,7 @@ export async function processDocumentAttachment(file: File): Promise<ChatAttachm
   let metaLabel = '文本文档';
 
   if (lower.endsWith('.pdf') || file.type === 'application/pdf') {
+    const { extractText, getDocumentProxy } = await import('unpdf');
     const buf = new Uint8Array(await file.arrayBuffer());
     const pdf = await getDocumentProxy(buf);
     const pageCount = pdf.numPages;
@@ -95,11 +94,13 @@ export async function processDocumentAttachment(file: File): Promise<ChatAttachm
     lower.endsWith('.docx') ||
     file.type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
   ) {
+    const { default: mammoth } = await import('mammoth');
     const arrayBuffer = await file.arrayBuffer();
     const res = await mammoth.extractRawText({ arrayBuffer });
     extractedText = (res.value || '').trim();
     metaLabel = 'Word 文档';
   } else if (lower.endsWith('.xlsx') || lower.endsWith('.xls') || lower.endsWith('.csv')) {
+    const XLSX = await import('xlsx');
     const arrayBuffer = await file.arrayBuffer();
     const wb = XLSX.read(arrayBuffer, { type: 'array' });
     const sheetTexts: string[] = [];
